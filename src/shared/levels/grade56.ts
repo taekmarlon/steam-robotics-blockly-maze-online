@@ -1,0 +1,793 @@
+import { LevelDef } from '../types';
+
+/**
+ * GRADE 5-6: "CYBER ENGINEERS — AUTONOMOUS AI TRACK" (Ages 10–12)
+ * Designed for upper-elementary competitive robotics engineering:
+ *  - Zero hand-holding starter blocks across all 20 levels
+ *  - Live JavaScript code view enabled by default
+ *  - Act 1 (L1–L3): High-precision obstacle kinematics
+ *  - Act 2 (L4–L7): Dual loops, NESTED counted loops, and precision patterns
+ *  - Act 3 (L8–L11): Complex sentinel repeatUntilGoal algorithms
+ *  - Act 4 (L12–L15): Multi-decoy single & DUAL-SENSOR (left + right) navigation
+ *  - Act 5 (L16–L20): Autonomous if-else & unassisted nested wall-following labyrinths
+ */
+export const GRADE_56_LEVELS: LevelDef[] = [
+  // ACT 1: KINEMATICS WARM-UP (L1–L3)
+  {
+    id: 'grade56-1',
+    category: 'grade56',
+    levelNumber: 1,
+    title: 'Plasma Chicane Sprint',
+    concept: 'sequencing',
+    skin: 'mecha_drone',
+    instructions:
+      'Calibrate Mecha Drone thrusters! Thread the plasma chicane to dock with the Quantum Processor in 7 blocks.',
+    playerHintBlocks: ['maze_turnRight', 'maze_turnLeft'],
+    playerHintNudge:
+      'Map out the exact kinematics path around the plasma barriers before hitting Run.',
+    idealUserBlocks: 7,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 4, 4, 4, 4, 0, 0, 0],
+      [0, 2, 1, 1, 4, 0, 0, 0],
+      [0, 4, 4, 1, 1, 3, 0, 0],
+      [0, 0, 0, 4, 4, 4, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: ['maze_moveForward', 'maze_turnLeft', 'maze_turnRight'],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 3,
+  },
+  {
+    id: 'grade56-2',
+    category: 'grade56',
+    levelNumber: 2,
+    title: 'Firewall Bypass Maneuver',
+    concept: 'sequencing',
+    skin: 'mecha_drone',
+    instructions:
+      'Double Plasma Barriers block direct access. Reroute Mecha Drone underneath in exactly 8 blocks.',
+    playerHintBlocks: ['maze_turnRight', 'maze_turnLeft'],
+    playerHintNudge:
+      'Map out the exact kinematics path around the plasma barriers before hitting Run.',
+    idealUserBlocks: 8,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 4, 4, 4, 4, 0, 0],
+      [0, 0, 2, 4, 4, 3, 0, 0],
+      [0, 0, 1, 1, 1, 1, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: ['maze_moveForward', 'maze_turnLeft', 'maze_turnRight'],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 3,
+  },
+  {
+    id: 'grade56-3',
+    category: 'grade56',
+    levelNumber: 3,
+    title: 'Tight Sector S-Curve',
+    concept: 'sequencing',
+    skin: 'mecha_drone',
+    instructions:
+      'Navigate the S-curve laser sector cleanly with 9 exact kinematic commands.',
+    playerHintBlocks: ['maze_turnRight', 'maze_turnLeft'],
+    playerHintNudge:
+      'Map out the exact kinematics path around the plasma barriers before hitting Run.',
+    idealUserBlocks: 9,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 1, 1, 1, 0, 0, 0],
+      [0, 0, 1, 4, 3, 0, 0, 0],
+      [0, 2, 1, 4, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: ['maze_moveForward', 'maze_turnLeft', 'maze_turnRight'],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 3,
+  },
+  // ACT 2: DUAL & NESTED COUNTED LOOPS (L4–L7)
+  {
+    id: 'grade56-4',
+    category: 'grade56',
+    levelNumber: 4,
+    title: 'Dual Vector Loops',
+    concept: 'counted_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'Compress a 10-step L-corridor into just 5 blocks using two counted repeat loops.',
+    playerHintBlocks: ['controls_repeat', 'maze_turnRight'],
+    playerHintNudge:
+      'Identify repeated leg lengths or nested symmetry to minimize your block count.',
+    idealUserBlocks: 5,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 2, 1, 1, 1, 1, 1, 0],
+      [0, 0, 0, 0, 0, 4, 1, 0],
+      [0, 0, 0, 0, 0, 4, 1, 0],
+      [0, 0, 0, 0, 0, 4, 1, 0],
+      [0, 0, 0, 0, 0, 0, 3, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'controls_repeat',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'controls_repeat', label: 'repeat N times' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 3,
+  },
+  {
+    id: 'grade56-5',
+    category: 'grade56',
+    levelNumber: 5,
+    title: 'Nested Loop Perimeter',
+    concept: 'counted_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'Engineering Challenge: Three equal 4-tile perimeter sides! Use a NESTED repeat loop (a loop inside a loop) to solve in only 4 blocks.',
+    playerHintBlocks: ['controls_repeat', 'maze_turnRight'],
+    playerHintNudge:
+      'Identify repeated leg lengths or nested symmetry to minimize your block count.',
+    idealUserBlocks: 4,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 2, 1, 1, 1, 1, 0, 0],
+      [0, 0, 4, 4, 4, 1, 0, 0],
+      [0, 0, 4, 0, 4, 1, 0, 0],
+      [0, 0, 4, 4, 4, 1, 0, 0],
+      [0, 3, 1, 1, 1, 1, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'controls_repeat',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'controls_repeat', label: 'repeat N times' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-6',
+    category: 'grade56',
+    levelNumber: 6,
+    title: 'Nested Square Telemetry',
+    concept: 'counted_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'Traverse a 3-leg counter-clockwise perimeter of 5-tile corridors in ONLY 4 blocks using nested loops.',
+    playerHintBlocks: ['controls_repeat', 'maze_turnLeft'],
+    playerHintNudge:
+      'Identify repeated leg lengths or nested symmetry to minimize your block count.',
+    idealUserBlocks: 4,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 3, 1, 1, 1, 1, 1, 0],
+      [0, 0, 4, 0, 0, 0, 1, 0],
+      [0, 0, 0, 4, 0, 0, 1, 0],
+      [0, 0, 0, 0, 4, 0, 1, 0],
+      [0, 0, 0, 0, 0, 4, 1, 0],
+      [0, 2, 1, 1, 1, 1, 1, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'controls_repeat',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'controls_repeat', label: 'repeat N times' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-7',
+    category: 'grade56',
+    levelNumber: 7,
+    title: 'Counted Zig-Zag Calibration',
+    concept: 'counted_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'Execute 3 identical step cycles plus a final approach to reach the dock in 6 blocks.',
+    playerHintBlocks: ['controls_repeat', 'maze_turnRight'],
+    playerHintNudge:
+      'Identify repeated leg lengths or nested symmetry to minimize your block count.',
+    idealUserBlocks: 6,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 1, 3, 0, 0],
+      [0, 0, 0, 1, 1, 4, 0, 0],
+      [0, 0, 1, 1, 4, 0, 0, 0],
+      [0, 2, 1, 4, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'controls_repeat',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'controls_repeat', label: 'repeat N times' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  // ACT 3: SENTINEL REPEAT-UNTIL ALGORITHMS (L8–L11)
+  {
+    id: 'grade56-8',
+    category: 'grade56',
+    levelNumber: 8,
+    title: 'Full-Grid Diagonal Ascent',
+    concept: 'until_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'Switch to sentinel looping! Ascend the entire 8×8 diagonal circuit in 5 blocks.',
+    playerHintBlocks: ['maze_forever', 'maze_turnRight'],
+    playerHintNudge:
+      'Isolate the minimal invariant step-cycle and check whether you must turn before moving.',
+    idealUserBlocks: 5,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 0, 0, 3, 1],
+      [0, 0, 0, 0, 0, 1, 1, 0],
+      [0, 0, 0, 0, 1, 1, 0, 0],
+      [0, 0, 0, 1, 1, 0, 0, 0],
+      [0, 0, 1, 1, 0, 0, 0, 0],
+      [0, 1, 1, 0, 0, 0, 0, 0],
+      [2, 1, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'maze_forever', label: 'repeat until goal' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-9',
+    category: 'grade56',
+    levelNumber: 9,
+    title: 'Hazard-Blocked Descent',
+    concept: 'until_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'A plasma barrier blocks the first tile ahead. Design a 5-block turn-first sentinel cycle to descend safely.',
+    playerHintBlocks: ['maze_forever', 'maze_turnRight'],
+    playerHintNudge:
+      'Isolate the minimal invariant step-cycle and check whether you must turn before moving.',
+    idealUserBlocks: 5,
+    startDirection: 1, // EAST
+    map: [
+      [1, 0, 0, 0, 0, 0, 0, 0],
+      [1, 2, 4, 0, 0, 0, 0, 0],
+      [0, 1, 1, 4, 0, 0, 0, 0],
+      [0, 0, 1, 1, 4, 0, 0, 0],
+      [0, 0, 0, 1, 1, 4, 0, 0],
+      [0, 0, 0, 0, 1, 1, 4, 0],
+      [0, 0, 0, 0, 0, 1, 3, 0],
+      [0, 0, 0, 0, 0, 0, 1, 1],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'maze_forever', label: 'repeat until goal' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-10',
+    category: 'grade56',
+    levelNumber: 10,
+    title: 'Asymmetric 2×1 Step Wave',
+    concept: 'until_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'This stepped bus advances 2 tiles east then 1 tile south on every cycle. Solve it in 6 blocks!',
+    playerHintBlocks: ['maze_forever', 'maze_turnRight'],
+    playerHintNudge:
+      'Isolate the minimal invariant step-cycle and check whether you must turn before moving.',
+    idealUserBlocks: 6,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 2, 1, 1, 4, 0, 0, 0],
+      [0, 0, 0, 1, 1, 1, 4, 0],
+      [0, 0, 0, 0, 0, 1, 1, 1],
+      [0, 0, 0, 0, 0, 0, 0, 3],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'maze_forever', label: 'repeat until goal' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-11',
+    category: 'grade56',
+    levelNumber: 11,
+    title: 'Three-Tile Orbit Loop',
+    concept: 'until_loops',
+    skin: 'mecha_drone',
+    instructions:
+      'Every leg of this square containment ring is 3 tiles long. Orbit to the Quantum Core in 5 blocks.',
+    playerHintBlocks: ['maze_forever', 'maze_turnLeft'],
+    playerHintNudge:
+      'Isolate the minimal invariant step-cycle and check whether you must turn before moving.',
+    idealUserBlocks: 5,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 3, 1, 1, 1, 0, 0],
+      [0, 0, 0, 4, 4, 1, 0, 0],
+      [0, 0, 0, 4, 4, 1, 0, 0],
+      [0, 0, 2, 1, 1, 1, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+    ],
+    requiredBlocks: [
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_forever', label: 'repeat until goal' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  // ACT 4: SINGLE & DUAL SENSOR CONDITIONALS (L12–L15)
+  {
+    id: 'grade56-12',
+    category: 'grade56',
+    levelNumber: 12,
+    title: 'Left-Sensor Decoy Filter',
+    concept: 'conditionals_if',
+    skin: 'mecha_drone',
+    instructions:
+      'Activate side LiDAR sensors! Spiral counter-clockwise while filtering out right-side plasma decoys in 4 blocks.',
+    playerHintBlocks: ['maze_if_left', 'maze_forever'],
+    playerHintNudge:
+      'Use LiDAR path sensors inside your loop to turn only on valid branches and ignore decoys.',
+    idealUserBlocks: 4,
+    startDirection: 3, // WEST
+    map: [
+      [0, 0, 0, 4, 0, 0, 0, 0],
+      [0, 1, 1, 1, 1, 1, 2, 0],
+      [4, 1, 0, 0, 0, 0, 0, 0],
+      [0, 1, 0, 0, 0, 0, 0, 0],
+      [0, 1, 0, 0, 3, 1, 1, 0],
+      [0, 1, 0, 0, 0, 0, 1, 4],
+      [0, 1, 1, 1, 1, 1, 1, 0],
+      [0, 0, 0, 4, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_if_left',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_if_left', label: 'if path to the left' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-13',
+    category: 'grade56',
+    levelNumber: 13,
+    title: 'Clockwise Plasma Spiral',
+    concept: 'conditionals_if',
+    skin: 'mecha_drone',
+    instructions:
+      'Ignore the left-side decoy stubs and spiral clockwise to the core using only 4 blocks.',
+    playerHintBlocks: ['maze_if_right', 'maze_forever'],
+    playerHintNudge:
+      'Use LiDAR path sensors inside your loop to turn only on valid branches and ignore decoys.',
+    idealUserBlocks: 4,
+    startDirection: 2, // SOUTH
+    map: [
+      [0, 0, 0, 4, 0, 0, 0, 0],
+      [0, 0, 0, 1, 0, 0, 0, 0],
+      [0, 0, 1, 1, 1, 2, 0, 0],
+      [0, 0, 0, 0, 0, 1, 1, 4],
+      [0, 1, 1, 3, 0, 1, 0, 4],
+      [0, 1, 0, 0, 0, 1, 0, 1],
+      [0, 1, 1, 1, 1, 1, 1, 1],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_if_right',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_if_right', label: 'if path to the right' },
+      { type: 'maze_turnRight', label: 'turn right' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-14',
+    category: 'grade56',
+    levelNumber: 14,
+    title: 'Deep Reactor Vortex',
+    concept: 'conditionals_if',
+    skin: 'mecha_drone',
+    instructions:
+      'A 5-turn full-grid reactor spiral! Write a minimal 4-block sensor loop to reach the center core.',
+    playerHintBlocks: ['maze_if_left', 'maze_forever'],
+    playerHintNudge:
+      'Use LiDAR path sensors inside your loop to turn only on valid branches and ignore decoys.',
+    idealUserBlocks: 4,
+    startDirection: 0, // NORTH
+    map: [
+      [1, 1, 1, 1, 1, 1, 1, 0],
+      [1, 0, 0, 0, 0, 0, 1, 0],
+      [1, 0, 1, 1, 1, 0, 1, 0],
+      [1, 0, 1, 3, 1, 0, 1, 0],
+      [1, 0, 0, 0, 1, 0, 1, 0],
+      [1, 0, 0, 0, 1, 0, 1, 0],
+      [1, 1, 1, 1, 1, 0, 2, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_if_left',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_if_left', label: 'if path to the left' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-15',
+    category: 'grade56',
+    levelNumber: 15,
+    title: 'Dual-Sensor S-Corridor',
+    concept: 'conditionals_if',
+    skin: 'mecha_drone',
+    instructions:
+      'This corridor bends BOTH left and right with zero decoy branches! Use TWO "if" sensor blocks (left AND right) inside one loop (6 blocks).',
+    playerHintBlocks: ['maze_if_left', 'maze_if_right'],
+    playerHintNudge:
+      'Use LiDAR path sensors inside your loop to turn only on valid branches and ignore decoys.',
+    idealUserBlocks: 6,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 2, 1, 1, 0, 1, 3, 0],
+      [0, 0, 0, 1, 0, 1, 0, 0],
+      [0, 0, 0, 1, 0, 1, 0, 0],
+      [0, 0, 0, 1, 1, 1, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_if_left',
+      'maze_if_right',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_if_left', label: 'if path to the left' },
+      { type: 'maze_if_right', label: 'if path to the right' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+      { type: 'maze_turnRight', label: 'turn right' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  // ACT 5: IF-ELSE & AUTONOMOUS NESTED SOLVERS (L16–L20)
+  {
+    id: 'grade56-16',
+    category: 'grade56',
+    levelNumber: 16,
+    title: 'If-Else Decoy Matrix (Left)',
+    concept: 'conditionals_ifelse',
+    skin: 'mecha_drone',
+    instructions:
+      'Decoy side paths appear on your turning side! Use "if path ahead ... else ..." to keep moving straight until blocked (4 blocks).',
+    playerHintBlocks: ['maze_ifElse', 'maze_forever'],
+    playerHintNudge:
+      'Build a priority decision tree: move ahead if open, otherwise branch cleanly on turns.',
+    idealUserBlocks: 4,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 1, 4, 1, 1, 1, 0, 0],
+      [0, 0, 1, 0, 0, 0, 0, 0],
+      [3, 1, 1, 1, 1, 1, 1, 0],
+      [0, 1, 0, 1, 0, 0, 1, 0],
+      [1, 1, 1, 4, 1, 0, 1, 0],
+      [0, 1, 0, 1, 0, 2, 1, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_ifElse',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_ifElse', label: 'if-else path' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-17',
+    category: 'grade56',
+    levelNumber: 17,
+    title: 'If-Else Decoy Matrix (Right)',
+    concept: 'conditionals_ifelse',
+    skin: 'mecha_drone',
+    instructions:
+      'High-density plasma decoy grid! Use "if path ahead" to ignore all 7 traps and turn right only at walls (4 blocks).',
+    playerHintBlocks: ['maze_ifElse', 'maze_forever'],
+    playerHintNudge:
+      'Build a priority decision tree: move ahead if open, otherwise branch cleanly on turns.',
+    idealUserBlocks: 4,
+    startDirection: 1, // EAST
+    map: [
+      [0, 0, 4, 0, 4, 0, 4, 0],
+      [0, 0, 1, 0, 1, 0, 1, 0],
+      [0, 2, 1, 1, 1, 1, 1, 0],
+      [0, 0, 1, 1, 0, 1, 1, 0],
+      [0, 0, 0, 0, 0, 0, 1, 0],
+      [0, 0, 1, 1, 0, 1, 1, 0],
+      [0, 1, 3, 1, 1, 1, 1, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_ifElse',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_ifElse', label: 'if-else path' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnRight', label: 'turn right' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-18',
+    category: 'grade56',
+    levelNumber: 18,
+    title: 'Build Nested AI From Scratch',
+    concept: 'conditionals_ifelse',
+    skin: 'mecha_drone',
+    instructions:
+      'No starter skeleton! Build a 6-block nested "if-else" autonomous solver from scratch to handle both left and right turns.',
+    playerHintBlocks: ['maze_ifElse', 'maze_forever'],
+    playerHintNudge:
+      'Build a priority decision tree: move ahead if open, otherwise branch cleanly on turns.',
+    idealUserBlocks: 6,
+    startDirection: 0, // NORTH
+    map: [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 3, 0, 0, 0, 0, 0],
+      [0, 0, 1, 1, 1, 1, 0, 0],
+      [0, 0, 0, 0, 0, 1, 0, 0],
+      [0, 1, 1, 1, 0, 1, 0, 0],
+      [0, 1, 0, 1, 1, 1, 0, 0],
+      [0, 2, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_ifElse',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_ifElse', label: 'if-else path' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-19',
+    category: 'grade56',
+    levelNumber: 19,
+    title: 'Full-Edge Serpent Corridor',
+    concept: 'conditionals_ifelse',
+    skin: 'mecha_drone',
+    instructions:
+      'Prove your autonomous nested if-else algorithm generalizes! Navigate this full 8×8 edge-hugging labyrinth (originally Classic Maze 2_19) in 6 blocks.',
+    playerHintBlocks: ['maze_ifElse', 'maze_forever'],
+    playerHintNudge:
+      'Build a priority decision tree: move ahead if open, otherwise branch cleanly on turns.',
+    idealUserBlocks: 6,
+    startDirection: 0, // NORTH
+    map: [
+      [1, 1, 1, 1, 1, 1, 1, 1],
+      [1, 0, 0, 0, 0, 0, 0, 1],
+      [1, 0, 1, 1, 1, 1, 1, 1],
+      [1, 0, 1, 0, 0, 0, 0, 0],
+      [1, 0, 1, 0, 1, 1, 1, 1],
+      [1, 0, 1, 0, 3, 0, 0, 1],
+      [1, 0, 1, 0, 0, 0, 0, 1],
+      [2, 0, 1, 1, 1, 1, 1, 1],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_ifElse',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_ifElse', label: 'if-else path' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+  {
+    id: 'grade56-20',
+    category: 'grade56',
+    levelNumber: 20,
+    title: 'Grand Autonomous Championship',
+    concept: 'conditionals_ifelse',
+    skin: 'mecha_drone',
+    instructions:
+      'Championship Finale! Deploy your 6-block autonomous nested if-else solver across a 32-step multi-turn Plasma Labyrinth to win the Cyber Engineer Championship!',
+    playerHintBlocks: ['maze_ifElse', 'maze_forever'],
+    playerHintNudge:
+      'Build a priority decision tree: move ahead if open, otherwise branch cleanly on turns.',
+    idealUserBlocks: 6,
+    startDirection: 1, // EAST
+    map: [
+      [2, 1, 1, 4, 1, 1, 1, 3],
+      [4, 0, 1, 4, 1, 0, 4, 0],
+      [1, 1, 1, 4, 1, 1, 1, 4],
+      [1, 0, 4, 0, 0, 4, 1, 0],
+      [1, 1, 1, 1, 4, 0, 1, 0],
+      [0, 4, 0, 1, 4, 0, 1, 0],
+      [0, 0, 0, 1, 1, 1, 1, 0],
+      [0, 0, 0, 0, 4, 0, 0, 0],
+    ],
+    toolbox: [
+      'maze_moveForward',
+      'maze_turnLeft',
+      'maze_turnRight',
+      'maze_forever',
+      'maze_ifElse',
+    ],
+    requiredBlocks: [
+      { type: 'maze_forever', label: 'repeat until goal' },
+      { type: 'maze_ifElse', label: 'if-else path' },
+      { type: 'maze_moveForward', label: 'move forward' },
+      { type: 'maze_turnRight', label: 'turn right' },
+      { type: 'maze_turnLeft', label: 'turn left' },
+    ],
+    stepModeEnabled: true,
+    stepSpeed: 2,
+  },
+];
