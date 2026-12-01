@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, QrCode, Smartphone } from 'lucide-react';
+import { pickPreferredPublicOrigin } from '../shared/publicUrl';
 
 interface SpectatorQrCardProps {
   roomCode: string;
@@ -9,29 +10,12 @@ interface SpectatorQrCardProps {
 }
 
 /**
- * Picks the best non-localhost classroom Wi-Fi / LAN URL so parents scanning
- * with their phones on the venue Wi-Fi connect immediately.
+ * Picks the canonical public production URL (online) or classroom Wi-Fi LAN URL (offline)
+ * so parents & students NEVER hit Vercel's "You Need Access" preview wall!
  */
 export function pickBestSpectatorUrl(roomCode: string, lanUrls: string[]): string {
-  // On public HTTPS deployments (Vercel / custom domain), prefer the browser's live HTTPS origin!
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    window.location.origin
-  ) {
-    return `${window.location.origin.replace(/\/$/, '')}/?spectate=${encodeURIComponent(roomCode)}`;
-  }
-
-  const httpsUrl = lanUrls.find((u) => u.startsWith('https://'));
-  const nonLocal = lanUrls.filter((u) => !u.includes('localhost'));
-  const preferred =
-    httpsUrl ||
-    nonLocal.find((u) => u.includes('://192.168.')) ||
-    nonLocal.find((u) => u.includes('://10.')) ||
-    nonLocal[0] ||
-    (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
-
-  return `${preferred.replace(/\/$/, '')}/?spectate=${encodeURIComponent(roomCode)}`;
+  const origin = pickPreferredPublicOrigin(lanUrls);
+  return `${origin}/?spectate=${encodeURIComponent(roomCode)}`;
 }
 
 export const SpectatorQrCard: React.FC<SpectatorQrCardProps> = ({

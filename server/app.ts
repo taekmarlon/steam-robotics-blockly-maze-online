@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import os from 'node:os';
+import {
+  isVercelProtectedPreviewHost,
+  stripVercelProtectedSuffix,
+} from '../src/shared/publicUrl';
 import { LivePlayerStatus } from '../src/shared/types';
 import { getAdminGuidesForCategory, getAdminLevelGuide } from './adminSolutions';
 import { issueStatelessAdminToken, verifyStatelessAdminToken } from './auth';
@@ -30,17 +34,30 @@ export function getLanUrls(port: number): string[] {
 
 /**
  * Computes shareable public URLs for QR codes & Google Meet-style links:
- * Prioritizes PUBLIC_APP_URL, incoming HTTPS proxy headers (Vercel / custom domains),
- * VERCEL_PROJECT_PRODUCTION_URL / VERCEL_URL, and local LAN IPs in dev.
+ * ALWAYS prioritizes PUBLIC_APP_URL, custom domains, and VERCEL_PROJECT_PRODUCTION_URL
+ * AHEAD of deployment-specific `.vercel.app` preview hashes so students & parents
+ * NEVER hit Vercel's "You Need Access" deployment protection screen!
  */
 export function resolveShareUrls(
   req: express.Request | undefined,
   port: number
 ): string[] {
   const urls: string[] = [];
+  const pushUnique = (rawUrl: string) => {
+    const clean = rawUrl.trim().replace(/\/$/, '');
+    if (clean && !urls.includes(clean)) {
+      urls.push(clean);
+    }
+  };
 
+  // 1. Explicit public app URL override (if configured)
   if (process.env.PUBLIC_APP_URL?.trim()) {
-    urls.push(process.env.PUBLIC_APP_URL.trim().replace(/\/$/, ''));
+    const raw = process.env.PUBLIC_APP_URL.trim();
+    pushUnique(
+      raw.startsWith('http://') || raw.startsWith('https://')
+        ? raw
+        : `https://${raw}`
+    );
   }
 
   const forwardedHost = req?.headers['x-forwarded-host'];
@@ -50,6 +67,32 @@ export function resolveShareUrls(
     '';
   const host = rawHost.split(',')[0].trim();
 
+  // 2. Custom non-Vercel domain (e.g., school domain attached to Vercel)
+  if (
+    host &&
+    !host.startsWith('localhost') &&
+    !host.startsWith('127.0.0.1') &&
+    !host.toLowerCase().endsWith('.vercel.app')
+  ) {
+    const forwardedProto = req?.headers['x-forwarded-proto'];
+    const proto = (
+      (Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto) ||
+      (process.env.VERCEL ? 'https' : 'http')
+    )
+      .split(',')[0]
+      .trim();
+    pushUnique(`${proto}://${host}`);
+  }
+
+  // 3. Vercel's public Production Domain verbatim (100% public — NO "You Need Access" gate!)
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
+    const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/$/, '');
+    pushUnique(`https://${prodHost}`);
+  }
+
+  // 4. Incoming host fallback (sanitizes protected `*-<hash>.vercel.app` to `<project>.vercel.app`!)
   if (host) {
     const forwardedProto = req?.headers['x-forwarded-proto'];
     const proto = (
@@ -59,23 +102,24 @@ export function resolveShareUrls(
       .split(',')[0]
       .trim();
 
-    const origin = `${proto}://${host}`;
-    if (!urls.includes(origin)) {
-      urls.push(origin);
+    if (host.toLowerCase().endsWith('.vercel.app')) {
+      pushUnique(stripVercelProtectedSuffix(`${proto}://${host}`));
+    } else if (!isVercelProtectedPreviewHost(host)) {
+      pushUnique(`${proto}://${host}`);
     }
   }
 
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    const prodUrl = `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-    if (!urls.includes(prodUrl)) urls.push(prodUrl);
-  } else if (process.env.VERCEL_URL) {
-    const deployUrl = `https://${process.env.VERCEL_URL}`;
-    if (!urls.includes(deployUrl)) urls.push(deployUrl);
+  // 5. VERCEL_URL fallback (also sanitized to public production domain)
+  if (process.env.VERCEL_URL?.trim()) {
+    const deployHost = process.env.VERCEL_URL.trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/$/, '');
+    pushUnique(stripVercelProtectedSuffix(`https://${deployHost}`));
   }
 
   if (!process.env.VERCEL) {
     for (const lan of getLanUrls(port)) {
-      if (!urls.includes(lan)) urls.push(lan);
+      pushUnique(lan);
     }
   }
 

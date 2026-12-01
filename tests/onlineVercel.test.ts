@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import type express from 'express';
+import { resolveShareUrls } from '../server/app';
 import {
   issueStatelessAdminToken,
   verifyStatelessAdminToken,
 } from '../server/auth';
 import { RoomStore } from '../server/roomStore';
+import {
+  isVercelProtectedPreviewHost,
+  pickPreferredPublicOrigin,
+  stripVercelProtectedSuffix,
+} from '../src/shared/publicUrl';
 
 describe('Online / Vercel Serverless Compatibility', () => {
   it('issues stateless HMAC admin tokens that verify across instances and reject tampering/expiry', () => {
@@ -129,5 +136,63 @@ describe('Online / Vercel Serverless Compatibility', () => {
   it('reports serverless storage mode without KV credentials', () => {
     const store = new RoomStore(null);
     expect(['local-disk', 'serverless-tmp']).toContain(store.getStorageMode());
+  });
+
+  it('never generates protected Vercel preview hash URLs (fixes "You Need Access" restriction)', () => {
+    // Exact protected preview domain from user screenshot:
+    const protectedHost =
+      'steam-robotics-blockly-maze-online-aftwkb7n0.vercel.app';
+    expect(isVercelProtectedPreviewHost(protectedHost)).toBe(true);
+    expect(
+      isVercelProtectedPreviewHost(
+        'steam-robotics-blockly-maze-online.vercel.app'
+      )
+    ).toBe(false);
+
+    expect(
+      stripVercelProtectedSuffix(`https://${protectedHost}`)
+    ).toBe('https://steam-robotics-blockly-maze-online.vercel.app');
+    expect(
+      stripVercelProtectedSuffix(
+        'https://steam-robotics-blockly-maze-online-git-main-team.vercel.app'
+      )
+    ).toBe('https://steam-robotics-blockly-maze-online.vercel.app');
+
+    // Even when Host opens the protected preview URL, resolveShareUrls + pickPreferredPublicOrigin
+    // MUST return the public production domain!
+    const prevProd = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    process.env.VERCEL_PROJECT_PRODUCTION_URL =
+      'steam-robotics-blockly-maze-online.vercel.app';
+
+    try {
+      const mockReq = {
+        headers: {
+          'x-forwarded-host': protectedHost,
+          'x-forwarded-proto': 'https',
+          host: protectedHost,
+        },
+      } as unknown as express.Request;
+
+      const urls = resolveShareUrls(mockReq, 3000);
+      expect(urls[0]).toBe(
+        'https://steam-robotics-blockly-maze-online.vercel.app'
+      );
+      expect(pickPreferredPublicOrigin(urls)).toBe(
+        'https://steam-robotics-blockly-maze-online.vercel.app'
+      );
+    } finally {
+      if (prevProd === undefined) {
+        delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+      } else {
+        process.env.VERCEL_PROJECT_PRODUCTION_URL = prevProd;
+      }
+      if (prevVercel === undefined) {
+        delete process.env.VERCEL;
+      } else {
+        process.env.VERCEL = prevVercel;
+      }
+    }
   });
 });

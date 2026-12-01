@@ -7,6 +7,46 @@ import crypto3 from "node:crypto";
 import express from "express";
 import os from "node:os";
 
+// src/shared/publicUrl.ts
+function isVercelProtectedPreviewHost(hostname) {
+  const host = hostname.trim().toLowerCase();
+  if (!host.endsWith(".vercel.app")) return false;
+  if (/^[a-z0-9-]+?-git-[a-z0-9-]+\.vercel\.app$/i.test(host)) {
+    return true;
+  }
+  if (/^[a-z0-9-]+?-(?=[a-z0-9]*\d)[a-z0-9]{8,10}(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(
+    host
+  )) {
+    return true;
+  }
+  return false;
+}
+function stripVercelProtectedSuffix(originOrUrl) {
+  const trimmed = originOrUrl.trim().replace(/\/$/, "");
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(
+      trimmed.startsWith("http://") || trimmed.startsWith("https://") ? trimmed : `https://${trimmed}`
+    );
+    const host = parsed.hostname.toLowerCase();
+    const gitMatch = host.match(/^([a-z0-9-]+?)-git-[a-z0-9-]+\.vercel\.app$/i);
+    if (gitMatch?.[1]) {
+      parsed.hostname = `${gitMatch[1]}.vercel.app`;
+      return parsed.origin.replace(/\/$/, "");
+    }
+    const hashMatch = host.match(
+      /^([a-z0-9-]+?)-(?=[a-z0-9]*\d)[a-z0-9]{8,10}(?:-[a-z0-9-]+)?\.vercel\.app$/i
+    );
+    if (hashMatch?.[1]) {
+      parsed.hostname = `${hashMatch[1]}.vercel.app`;
+      return parsed.origin.replace(/\/$/, "");
+    }
+    return parsed.origin.replace(/\/$/, "");
+  } catch {
+    return trimmed;
+  }
+}
+
 // server/adminSolutions.ts
 var ADMIN_LEVEL_GUIDES = {
   "grade12-1": {
@@ -4819,30 +4859,46 @@ function getLanUrls(port) {
 }
 function resolveShareUrls(req, port) {
   const urls = [];
+  const pushUnique = (rawUrl) => {
+    const clean = rawUrl.trim().replace(/\/$/, "");
+    if (clean && !urls.includes(clean)) {
+      urls.push(clean);
+    }
+  };
   if (process.env.PUBLIC_APP_URL?.trim()) {
-    urls.push(process.env.PUBLIC_APP_URL.trim().replace(/\/$/, ""));
+    const raw = process.env.PUBLIC_APP_URL.trim();
+    pushUnique(
+      raw.startsWith("http://") || raw.startsWith("https://") ? raw : `https://${raw}`
+    );
   }
   const forwardedHost = req?.headers["x-forwarded-host"];
   const rawHost = (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req?.headers.host || "";
   const host = rawHost.split(",")[0].trim();
+  if (host && !host.startsWith("localhost") && !host.startsWith("127.0.0.1") && !host.toLowerCase().endsWith(".vercel.app")) {
+    const forwardedProto = req?.headers["x-forwarded-proto"];
+    const proto = ((Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto) || (process.env.VERCEL ? "https" : "http")).split(",")[0].trim();
+    pushUnique(`${proto}://${host}`);
+  }
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
+    const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL.trim().replace(/^https?:\/\//i, "").replace(/\/$/, "");
+    pushUnique(`https://${prodHost}`);
+  }
   if (host) {
     const forwardedProto = req?.headers["x-forwarded-proto"];
     const proto = ((Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto) || (process.env.VERCEL || !host.startsWith("localhost") ? "https" : "http")).split(",")[0].trim();
-    const origin = `${proto}://${host}`;
-    if (!urls.includes(origin)) {
-      urls.push(origin);
+    if (host.toLowerCase().endsWith(".vercel.app")) {
+      pushUnique(stripVercelProtectedSuffix(`${proto}://${host}`));
+    } else if (!isVercelProtectedPreviewHost(host)) {
+      pushUnique(`${proto}://${host}`);
     }
   }
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    const prodUrl = `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-    if (!urls.includes(prodUrl)) urls.push(prodUrl);
-  } else if (process.env.VERCEL_URL) {
-    const deployUrl = `https://${process.env.VERCEL_URL}`;
-    if (!urls.includes(deployUrl)) urls.push(deployUrl);
+  if (process.env.VERCEL_URL?.trim()) {
+    const deployHost = process.env.VERCEL_URL.trim().replace(/^https?:\/\//i, "").replace(/\/$/, "");
+    pushUnique(stripVercelProtectedSuffix(`https://${deployHost}`));
   }
   if (!process.env.VERCEL) {
     for (const lan of getLanUrls(port)) {
-      if (!urls.includes(lan)) urls.push(lan);
+      pushUnique(lan);
     }
   }
   return urls.length > 0 ? urls : [`http://localhost:${port}`];

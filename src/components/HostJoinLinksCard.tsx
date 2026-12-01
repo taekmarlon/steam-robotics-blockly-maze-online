@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, Link2, QrCode } from 'lucide-react';
 import { CATEGORY_LIST, CATEGORY_MAP } from '../shared/levels';
+import { pickPreferredPublicOrigin } from '../shared/publicUrl';
 import { ALL_ROOMS_CODE, GradeCategory } from '../shared/types';
 
 interface HostJoinLinksCardProps {
@@ -18,24 +19,7 @@ type LinkVariant =
   | 'spectator_all';
 
 export function pickPreferredLanOrigin(lanUrls: string[]): string {
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    window.location.origin
-  ) {
-    return window.location.origin.replace(/\/$/, '');
-  }
-  const httpsUrl = lanUrls.find((u) => u.startsWith('https://'));
-  const nonLocal = lanUrls.filter((u) => !u.includes('localhost'));
-  const preferred =
-    httpsUrl ||
-    nonLocal.find((u) => u.includes('://192.168.')) ||
-    nonLocal.find((u) => u.includes('://10.')) ||
-    nonLocal[0] ||
-    (typeof window !== 'undefined'
-      ? window.location.origin
-      : 'http://localhost:3000');
-  return preferred.replace(/\/$/, '');
+  return pickPreferredPublicOrigin(lanUrls);
 }
 
 export function buildStudentJoinUrl(

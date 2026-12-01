@@ -27,6 +27,10 @@ import {
 } from './network/multiplayerClient';
 import { CATEGORY_MAP, CONCEPT_LABELS, getLevel } from './shared/levels';
 import {
+  isVercelProtectedPreviewHost,
+  stripVercelProtectedSuffix,
+} from './shared/publicUrl';
+import {
   AdminMonitorSnapshot,
   ALL_ROOMS_CODE,
   GradeCategory,
@@ -173,6 +177,23 @@ export const App: React.FC = () => {
     }
     void fetchRooms()
       .then((res) => {
+        // If Host accidentally opened a Vercel protected deployment-hash preview URL
+        // (e.g. `*-aftwkb7n0.vercel.app`), automatically bounce to the public production domain!
+        if (
+          typeof window !== 'undefined' &&
+          isVercelProtectedPreviewHost(window.location.hostname)
+        ) {
+          const publicOrigin =
+            res.lanUrls.find((u) => u.startsWith('https://')) ||
+            stripVercelProtectedSuffix(window.location.origin);
+          if (publicOrigin && publicOrigin !== window.location.origin) {
+            window.location.replace(
+              `${publicOrigin}${window.location.pathname}${window.location.search}`
+            );
+            return;
+          }
+        }
+
         setExistingRooms(res.rooms);
         setLanUrls(res.lanUrls);
         // If visitor opened bare IP with no ?join= or ?spectate= and no saved session, route to Host's Active Default Room!

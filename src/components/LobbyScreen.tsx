@@ -13,6 +13,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { CATEGORY_LIST, CATEGORY_MAP } from '../shared/levels';
+import { pickPreferredPublicOrigin } from '../shared/publicUrl';
 import { GradeCategory } from '../shared/types';
 
 const AVATARS = ['🤖', '🚀', '⚡', '🦊', '🦁', '🛸', '🧠', '⚙️', '🌟', '🦖'];
@@ -329,7 +330,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             >
               <Radio size={16} />
               <span>
-                Share QR ({lanUrls[lanUrls.length - 1] || 'localhost:3000'})
+                Share QR (
+                {pickPreferredPublicOrigin(lanUrls).replace(/^https?:\/\//, '')}
+                )
               </span>
             </button>
           </div>
