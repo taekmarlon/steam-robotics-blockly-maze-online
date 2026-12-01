@@ -36,7 +36,7 @@ export async function fetchRooms(adminToken?: string | null): Promise<{
   if (adminToken) {
     headers.Authorization = `Bearer ${adminToken}`;
   }
-  const res = await fetch('/api/rooms', { headers });
+  const res = await fetch('/api/rooms', { headers, cache: 'no-store' });
   if (!res.ok) throw new Error('Failed to load rooms');
   return res.json();
 }
@@ -140,7 +140,8 @@ export async function joinRoom(params: {
 
 export async function fetchRoomSnapshot(roomCode: string): Promise<RoomSnapshot> {
   const res = await fetch(
-    `/api/rooms/${encodeURIComponent(roomCode)}/snapshot`
+    `/api/rooms/${encodeURIComponent(roomCode)}/snapshot`,
+    { cache: 'no-store' }
   );
   if (!res.ok) throw new Error('Failed to load room snapshot');
   return res.json();
@@ -274,6 +275,7 @@ export async function fetchAdminMonitor(
     `/api/admin/rooms/${encodeURIComponent(roomCode)}/monitor`,
     {
       headers: { Authorization: `Bearer ${adminToken}` },
+      cache: 'no-store',
     }
   );
   if (!res.ok) {
@@ -714,11 +716,17 @@ export class ArenaSocketClient {
     this.usingCloudHttp = true;
     this.ws = null;
 
+    let hiddenTickCounter = 0;
     void this.runCloudSyncTick();
     this.pollIntervalId = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        hiddenTickCounter += 1;
+        if (hiddenTickCounter % 3 !== 0) return;
+      } else {
+        hiddenTickCounter = 0;
+      }
       void this.runCloudSyncTick();
-    }, 2200);
+    }, 1400);
 
     if (typeof document !== 'undefined') {
       this.visibilityListener = () => {
@@ -727,7 +735,12 @@ export class ArenaSocketClient {
         }
       };
       document.addEventListener('visibilitychange', this.visibilityListener);
+      window.addEventListener('focus', this.visibilityListener);
     }
+  }
+
+  forceSyncNow(): void {
+    void this.runCloudSyncTick();
   }
 
   private scheduleQuickCloudFlush(): void {
@@ -758,6 +771,7 @@ export class ArenaSocketClient {
       const res = await fetch('/api/sync', {
         method: 'POST',
         headers,
+        cache: 'no-store',
         body: JSON.stringify({
           room: this.roomCode,
           playerId: this.playerId,
@@ -773,6 +787,7 @@ export class ArenaSocketClient {
 
       const data = (await res.json()) as {
         ok?: boolean;
+        transientNodeMiss?: boolean;
         stationReleased?: boolean;
         rooms?: RoomSummaryItem[];
         snapshot?: RoomSnapshot;
@@ -781,6 +796,10 @@ export class ArenaSocketClient {
 
       if (this.closedManually) return;
       this.onConnectionChange?.(true);
+
+      if (data.transientNodeMiss) {
+        return;
+      }
 
       if (data.rooms) {
         this.onRoomsSummary?.(data.rooms);
@@ -840,6 +859,7 @@ export class ArenaSocketClient {
     }
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
+      window.removeEventListener('focus', this.visibilityListener);
       this.visibilityListener = null;
     }
     this.ws?.close();

@@ -119,6 +119,7 @@ export function buildLeaderboardEntries(
       avatar: player.avatar,
       category: player.category,
       isBot: Boolean(player.isBot),
+      releasedByTeacher: Boolean(player.releasedByTeacher),
       connected: player.connected,
       currentLevel: player.currentLevel,
       levelsCompleted: completed.length,

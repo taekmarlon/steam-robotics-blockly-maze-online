@@ -243,6 +243,7 @@ export interface LeaderboardEntry {
   avatar: string;
   category: GradeCategory;
   isBot: boolean;
+  releasedByTeacher?: boolean;
   connected: boolean;
   currentLevel: number;
   levelsCompleted: number;
@@ -288,6 +289,7 @@ export interface RoomSummaryItem {
   playerCount: number;
   onlineCount: number;
   needingHelpCount: number;
+  heatNumber: number;
   lockedCategory: GradeCategory | null;
   createdAt: string;
   isActiveDefault: boolean;

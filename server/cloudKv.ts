@@ -1,10 +1,15 @@
+import Redis from 'ioredis';
+
 /**
- * Optional Zero-Dependency Upstash Redis / Vercel KV Cloud Adapter.
- * Automatically activates when KV_REST_API_URL + KV_REST_API_TOKEN
- * (or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN) are set in Vercel.
- * Falls back cleanly to /tmp + warm serverless instance memory when unset.
+ * Universal Vercel Cloud Redis / KV Adapter.
+ * Supports BOTH:
+ * 1) Upstash REST API (KV_REST_API_URL + KV_REST_API_TOKEN or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN)
+ * 2) Standard Redis TCP/TLS URL (REDIS_URL or KV_URL) via ioredis
+ * Uses atomic Redis Hash commands (HSET, HDEL, HGETALL) so student heartbeats
+ * NEVER overwrite Host Start-Match or Release-Heat room updates!
  */
-function getKvCredentials(): { url: string; token: string } | null {
+
+function getRestCredentials(): { url: string; token: string } | null {
   const url =
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
   const token =
@@ -15,44 +20,108 @@ function getKvCredentials(): { url: string; token: string } | null {
   return { url: url.trim().replace(/\/$/, ''), token: token.trim() };
 }
 
-export function isCloudKvConfigured(): boolean {
-  return getKvCredentials() !== null;
+function getRedisTcpUrl(): string | null {
+  const raw = process.env.REDIS_URL || process.env.KV_URL || '';
+  return raw.trim() ? raw.trim() : null;
 }
 
-export async function kvGetJson<T>(key: string): Promise<T | null> {
-  const creds = getKvCredentials();
-  if (!creds) return null;
-  try {
-    const res = await fetch(creds.url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${creds.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(['GET', key]),
+const globalRedisRef = globalThis as unknown as {
+  __STEAM_ARENA_IOREDIS__?: Redis;
+};
+
+function getIoRedisClient(): Redis | null {
+  const tcpUrl = getRedisTcpUrl();
+  if (!tcpUrl) return null;
+  if (!globalRedisRef.__STEAM_ARENA_IOREDIS__) {
+    globalRedisRef.__STEAM_ARENA_IOREDIS__ = new Redis(tcpUrl, {
+      maxRetriesPerRequest: 2,
+      enableReadyCheck: false,
+      lazyConnect: false,
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { result?: string | null };
-    if (!data.result || typeof data.result !== 'string') return null;
-    return JSON.parse(data.result) as T;
+    globalRedisRef.__STEAM_ARENA_IOREDIS__.on('error', () => {
+      // Prevent unhandled error event crashes on transient network blips
+    });
+  }
+  return globalRedisRef.__STEAM_ARENA_IOREDIS__;
+}
+
+export function isCloudKvConfigured(): boolean {
+  return getRestCredentials() !== null || getRedisTcpUrl() !== null;
+}
+
+async function runUpstashCommand(args: string[]): Promise<unknown> {
+  const creds = getRestCredentials();
+  if (!creds) return null;
+  const res = await fetch(creds.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${creds.token}`,
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    },
+    body: JSON.stringify(args),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { result?: unknown };
+  return data.result ?? null;
+}
+
+export async function kvHGetAll(
+  hashKey: string
+): Promise<Record<string, string> | null> {
+  try {
+    if (getRestCredentials()) {
+      const raw = await runUpstashCommand(['HGETALL', hashKey]);
+      if (!Array.isArray(raw) || raw.length === 0) return {};
+      const out: Record<string, string> = {};
+      for (let i = 0; i < raw.length; i += 2) {
+        const k = String(raw[i] ?? '');
+        const v = String(raw[i + 1] ?? '');
+        if (k) out[k] = v;
+      }
+      return out;
+    }
+
+    const client = getIoRedisClient();
+    if (client) {
+      return await client.hgetall(hashKey);
+    }
   } catch {
-    return null;
+    // Fall back gracefully
+  }
+  return null;
+}
+
+export async function kvHSet(
+  hashKey: string,
+  field: string,
+  value: string
+): Promise<void> {
+  try {
+    if (getRestCredentials()) {
+      await runUpstashCommand(['HSET', hashKey, field, value]);
+      return;
+    }
+    const client = getIoRedisClient();
+    if (client) {
+      await client.hset(hashKey, field, value);
+    }
+  } catch {
+    // Best-effort cloud write
   }
 }
 
-export async function kvSetJson<T>(key: string, value: T): Promise<void> {
-  const creds = getKvCredentials();
-  if (!creds) return;
+export async function kvHDel(hashKey: string, field: string): Promise<void> {
   try {
-    await fetch(creds.url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${creds.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(['SET', key, JSON.stringify(value)]),
-    });
+    if (getRestCredentials()) {
+      await runUpstashCommand(['HDEL', hashKey, field]);
+      return;
+    }
+    const client = getIoRedisClient();
+    if (client) {
+      await client.hdel(hashKey, field);
+    }
   } catch {
-    // Best-effort cloud sync
+    // Best-effort cloud delete
   }
 }

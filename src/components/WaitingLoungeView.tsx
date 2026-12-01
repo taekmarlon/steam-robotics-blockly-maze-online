@@ -1,16 +1,25 @@
 import React from 'react';
-import { CheckCircle2, Clock, Radio, Sparkles, Users } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Radio,
+  RefreshCw,
+  Sparkles,
+  Users,
+} from 'lucide-react';
 import { CATEGORY_MAP } from '../shared/levels';
 import { PlayerRecord, RoomSnapshot } from '../shared/types';
 
 interface WaitingLoungeViewProps {
   player: PlayerRecord;
   snapshot: RoomSnapshot | null;
+  onForceSyncNow?: () => void;
 }
 
 export const WaitingLoungeView: React.FC<WaitingLoungeViewProps> = ({
   player,
   snapshot,
+  onForceSyncNow,
 }) => {
   const catMeta = CATEGORY_MAP[player.category];
   const readyPlayers = snapshot?.leaderboard ?? [];
@@ -29,6 +38,17 @@ export const WaitingLoungeView: React.FC<WaitingLoungeViewProps> = ({
         <div className="lounge-status-pill">
           <Radio size={14} className="pulse-dot-icon" />
           <span>CONNECTED TO TOURNAMENT HOST · STANDBY</span>
+          {onForceSyncNow && (
+            <button
+              type="button"
+              className="mini-action-btn"
+              style={{ marginLeft: '6px', padding: '2px 8px' }}
+              onClick={onForceSyncNow}
+              title="Check Host Start Signal Immediately"
+            >
+              <RefreshCw size={11} /> Sync
+            </button>
+          )}
         </div>
 
         <h1>You&apos;re In! Waiting for Host to Start...</h1>

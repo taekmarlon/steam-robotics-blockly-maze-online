@@ -9,6 +9,7 @@ import {
   Layers,
   Play,
   PlusCircle,
+  RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
@@ -22,8 +23,10 @@ import {
   createRoom,
   deleteAdminRoom,
   fetchAdminBackups,
+  fetchRooms,
   getBackupCsvExportUrl,
   openRehearsalRoom,
+  releaseAllStationsNextHeat,
   restoreAdminBackup,
   safeResetTournamentRoom,
   setActiveDefaultRoom,
@@ -76,6 +79,11 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
   >('all');
   const [newSetDefault, setNewSetDefault] = useState(false);
   const [newWaitHostStart, setNewWaitHostStart] = useState(false);
+
+  // Extra-Security "Release All Stations for Next Heat" Modal state
+  const [releaseModalRoom, setReleaseModalRoom] = useState<string | null>(null);
+  const [releaseConfirmText, setReleaseConfirmText] = useState('');
+  const [releaseError, setReleaseError] = useState<string | null>(null);
 
   // High-Security Safe Reset Modal state
   const [resetModalOpen, setResetModalOpen] = useState(false);
@@ -278,8 +286,8 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
       <div className="tournament-two-col">
         <section className="report-box">
           <h2>
-            <Play size={17} /> Match Start Gate &amp; Safe Tournament Reset (
-            {roomCode})
+            <Play size={17} /> Match Start Gate, Next Heat Release &amp; Safe
+            Reset ({roomCode})
           </h2>
           <p className="muted-note" style={{ marginBottom: '12px' }}>
             Choose whether students start Mission 1 immediately upon joining the
@@ -322,7 +330,7 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                 {!monitorData.hostMatchStarted ? (
                   <button
                     type="button"
-                    className="btn-primary"
+                    className="btn-primary btn-go-match"
                     disabled={busy}
                     onClick={async () => {
                       setBusy(true);
@@ -379,6 +387,40 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                 )}
               </div>
             )}
+          </div>
+
+          <hr className="soft-divider" />
+
+          <div className="next-heat-inline-callout">
+            <div>
+              <div className="next-heat-title-row">
+                <span className="heat-badge">
+                  HEAT #{monitorData?.heatNumber || 1}
+                </span>
+                <strong>
+                  Release Stations for Next Heat ({roomCode})
+                </strong>
+              </div>
+              <p>
+                Returns all student tablets &amp; laptops in{' '}
+                <strong>{roomCode}</strong> back to the Join Lobby for{' '}
+                <strong>Heat #{(monitorData?.heatNumber || 1) + 1}</strong>{' '}
+                while keeping 100% of previous scores on the leaderboard!
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={busy}
+              onClick={() => {
+                setReleaseConfirmText('');
+                setReleaseError(null);
+                setReleaseModalRoom(roomCode);
+              }}
+            >
+              <RefreshCw size={15} />
+              <span>Release All Stations for Next Heat...</span>
+            </button>
           </div>
 
           <hr className="soft-divider" />
@@ -568,7 +610,8 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                 </div>
 
                 <div className="managed-room-sub">
-                  {r.playerCount} coders ({r.onlineCount} online)
+                  Heat #{r.heatNumber || 1} · {r.playerCount} coders (
+                  {r.onlineCount} online)
                   {r.needingHelpCount > 0
                     ? ` · ⚠️ ${r.needingHelpCount} needs help`
                     : ''}{' '}
@@ -576,7 +619,7 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                   {r.waitForHostStart
                     ? r.hostMatchStarted
                       ? 'Lounge Started'
-                      : 'Waiting for Host Start'
+                      : '🚦 Waiting for Host Start'
                     : 'Immediate Start'}
                 </div>
 
@@ -592,6 +635,54 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                   ) : (
                     <span className="selected-pill">✓ Currently Selected</span>
                   )}
+
+                  {r.waitForHostStart && !r.hostMatchStarted && (
+                    <button
+                      type="button"
+                      className="mini-action-btn primary"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const res = await setHostStartGate(
+                            r.roomCode,
+                            { hostMatchStarted: true },
+                            adminToken
+                          );
+                          onSyncState({
+                            rooms: res.rooms,
+                            monitor:
+                              r.roomCode === roomCode ? res.monitor : undefined,
+                            snapshot:
+                              r.roomCode === roomCode
+                                ? res.snapshot
+                                : undefined,
+                          });
+                          setBannerMsg(
+                            `Started Match for ${r.roomCode} — all waiting coders launched into Mission 1!`
+                          );
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <Play size={12} /> Start Match
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="mini-action-btn"
+                    disabled={busy}
+                    onClick={() => {
+                      setReleaseConfirmText('');
+                      setReleaseError(null);
+                      setReleaseModalRoom(r.roomCode);
+                    }}
+                    title="Release stations in this link for the Next Heat (keeps all scores)"
+                  >
+                    <RefreshCw size={12} /> Release Heat
+                  </button>
 
                   {!r.isActiveDefault && !r.isRehearsal && (
                     <button
@@ -718,6 +809,133 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
           </div>
         )}
       </section>
+
+      {/* Extra-Security Type "confirm" Modal for Release All Stations (Invite Links Tab) */}
+      {releaseModalRoom && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal-card release-confirm-modal">
+            <div className="modal-header-row">
+              <div className="host-modal-title">
+                <AlertTriangle size={20} className="warn-icon-magenta" />
+                <h2>
+                  Confirm Release All Stations ({releaseModalRoom} → Heat #
+                  {(
+                    rooms.find((r) => r.roomCode === releaseModalRoom)
+                      ?.heatNumber ||
+                    monitorData?.heatNumber ||
+                    1
+                  ) + 1}
+                  )
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-close-btn"
+                onClick={() => setReleaseModalRoom(null)}
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="release-warning-box">
+              <p>
+                This will immediately return{' '}
+                <strong>
+                  all student tablets &amp; laptops in {releaseModalRoom}
+                </strong>{' '}
+                back to the Join Lobby for the next heat.
+              </p>
+              <p className="release-safe-note">
+                ✓ All previous players&apos; scores, rankings, and standing
+                reports are <strong>100% preserved</strong> on the leaderboard.
+              </p>
+            </div>
+
+            <form
+              className="admin-pin-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (releaseConfirmText.trim().toLowerCase() !== 'confirm') {
+                  return;
+                }
+                setBusy(true);
+                setReleaseError(null);
+                try {
+                  const targetCode = releaseModalRoom;
+                  const res = await releaseAllStationsNextHeat(
+                    targetCode,
+                    releaseConfirmText.trim(),
+                    adminToken
+                  );
+                  const roomsRes = await fetchRooms(adminToken);
+                  onSyncState({
+                    rooms: roomsRes.rooms,
+                    monitor:
+                      targetCode === roomCode ? res.monitor : undefined,
+                    snapshot:
+                      targetCode === roomCode ? res.snapshot : undefined,
+                  });
+                  setReleaseModalRoom(null);
+                  setReleaseConfirmText('');
+                  setBannerMsg(
+                    `Released all stations in ${targetCode} for Heat #${res.heatNumber} (all previous scores preserved)!`
+                  );
+                } catch (err) {
+                  setReleaseError(
+                    err instanceof Error ? err.message : 'Release failed'
+                  );
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <label htmlFor="tourney-release-confirm-input">
+                To prevent accidental release during a live match, type{' '}
+                <code className="confirm-word-badge">confirm</code> below:
+              </label>
+              <input
+                id="tourney-release-confirm-input"
+                type="text"
+                placeholder='Type "confirm" to unlock release button'
+                value={releaseConfirmText}
+                onChange={(e) => setReleaseConfirmText(e.target.value)}
+                autoComplete="off"
+                autoFocus
+              />
+
+              {releaseError && (
+                <div className="error-banner">{releaseError}</div>
+              )}
+
+              <div className="modal-actions" style={{ marginTop: '8px' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setReleaseModalRoom(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={
+                    busy ||
+                    releaseConfirmText.trim().toLowerCase() !== 'confirm'
+                  }
+                >
+                  <RefreshCw size={15} />
+                  <span>
+                    {busy
+                      ? 'Releasing Stations...'
+                      : `Release ${releaseModalRoom} for Next Heat`}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* High-Security "Archive & Reset for New Tournament" Modal */}
       {resetModalOpen && (

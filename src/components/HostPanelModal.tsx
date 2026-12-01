@@ -109,8 +109,8 @@ export const HostPanelModal: React.FC<HostPanelModalProps> = ({
                   onOpenAdminTournamentSetup();
                 }}
               >
-                <Settings2 size={15} /> Create Session Link / Safe Reset /
-                Backups
+                <Settings2 size={15} /> Create Link / Start &amp; Release Heat /
+                Safe Reset
               </button>
 
               <button

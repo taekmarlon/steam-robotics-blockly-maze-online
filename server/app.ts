@@ -115,8 +115,15 @@ export function createArenaApp(options?: {
   const app = express();
   app.use(express.json({ limit: '128kb' }));
 
-  // Cloud KV auto-hydration before /api/* and guaranteed flush before response ends
+  // Cloud KV auto-hydration before /api/*, strict no-cache headers, and guaranteed flush before response ends
   app.use('/api', async (_req, res, next) => {
+    res.setHeader(
+      'Cache-Control',
+      'no-store, no-cache, must-revalidate, proxy-revalidate'
+    );
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     try {
       await store.hydrateFromCloudKv();
     } catch {
@@ -164,12 +171,32 @@ export function createArenaApp(options?: {
   const handleLiveSync: express.RequestHandler = (req, res) => {
     const urls = resolveShareUrls(req, port);
     const isAdmin = isAdminAuthenticated(req);
-    const rawRoom =
-      (typeof req.body?.room === 'string' ? req.body.room : null) ||
-      (typeof req.query.room === 'string' ? req.query.room : null) ||
-      store.getActiveDefaultRoom().roomCode;
+    const explicitRawRoom =
+      (typeof req.body?.room === 'string' && req.body.room.trim()
+        ? req.body.room
+        : null) ||
+      (typeof req.query.room === 'string' && req.query.room.trim()
+        ? req.query.room
+        : null);
 
+    const rawRoom = explicitRawRoom || store.getActiveDefaultRoom().roomCode;
     const requestedCode = normalizeRoomCode(rawRoom);
+
+    // If a client explicitly synced a custom room that isn't on this isolated tmp node yet,
+    // never kick the student out or overwrite their screen with STEAM-101!
+    if (
+      explicitRawRoom &&
+      requestedCode !== ALL_ROOMS_CODE &&
+      !store.hasRoom(requestedCode)
+    ) {
+      res.json({
+        ok: true,
+        storageMode: store.getStorageMode(),
+        transientNodeMiss: true,
+      });
+      return;
+    }
+
     const roomCode = store.hasRoom(requestedCode)
       ? requestedCode
       : store.getActiveDefaultRoom().roomCode;
@@ -182,6 +209,14 @@ export function createArenaApp(options?: {
     let stationReleased = false;
     if (playerId && roomCode !== ALL_ROOMS_CODE) {
       const hb = store.touchPlayerHeartbeat(roomCode, playerId);
+      if (hb.coldNodeMiss) {
+        res.json({
+          ok: true,
+          storageMode: store.getStorageMode(),
+          transientNodeMiss: true,
+        });
+        return;
+      }
       stationReleased = hb.stationReleased;
 
       if (!stationReleased) {

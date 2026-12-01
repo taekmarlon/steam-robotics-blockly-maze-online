@@ -444,7 +444,11 @@ export const App: React.FC = () => {
   const stationLockEnabled = snapshot?.stationLockEnabled ?? true;
   const heatNumber = snapshot?.heatNumber ?? 1;
   const isHeldInWaitingLounge = Boolean(
-    player && snapshot && snapshot.waitForHostStart && !snapshot.hostMatchStarted
+    player &&
+      snapshot &&
+      snapshot.roomCode === player.roomCode &&
+      snapshot.waitForHostStart &&
+      !snapshot.hostMatchStarted
   );
 
   // Flash Lesson #1 GO! stamp on every waiting tablet the instant Host clicks Start Match!
@@ -654,7 +658,11 @@ export const App: React.FC = () => {
           onOpenAdminMonitor={() => handleSelectTab('admin')}
         />
       ) : isHeldInWaitingLounge ? (
-        <WaitingLoungeView player={player} snapshot={snapshot} />
+        <WaitingLoungeView
+          player={player}
+          snapshot={snapshot}
+          onForceSyncNow={() => socketRef.current?.forceSyncNow()}
+        />
       ) : (
         <MazeWorkspace
           player={player}

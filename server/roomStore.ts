@@ -17,7 +17,12 @@ import {
   RoomSummaryItem,
 } from '../src/shared/types';
 import { getAdminLevelGuide } from './adminSolutions';
-import { isCloudKvConfigured, kvGetJson, kvSetJson } from './cloudKv';
+import {
+  isCloudKvConfigured,
+  kvHDel,
+  kvHGetAll,
+  kvHSet,
+} from './cloudKv';
 import {
   buildLeaderboardEntries,
   buildPlayerStandingReport,
@@ -41,6 +46,7 @@ export interface RoomData {
   hostMatchStarted: boolean;
   stationLockEnabled: boolean;
   heatNumber: number;
+  lastResetAt?: string;
   players: Record<string, PlayerRecord>;
   recentActivity: ActivityEvent[];
 }
@@ -124,21 +130,29 @@ function evaluatePlayerHelp(player: PlayerRecord): {
   return { needsHelp: false, helpReason: null };
 }
 
-const CLOUD_KV_ROOMS_KEY = 'steam_robotics_online_rooms_v1';
-const CLOUD_KV_BACKUPS_KEY = 'steam_robotics_online_backups_v1';
+const CLOUD_KV_ROOMS_HASH = 'steam_robotics_rooms_hash_v2';
+const CLOUD_KV_HEARTBEATS_HASH = 'steam_robotics_heartbeats_hash_v2';
+const CLOUD_KV_BACKUPS_HASH = 'steam_robotics_backups_hash_v2';
 const ONLINE_HEARTBEAT_TTL_MS = 30_000;
 
-function isLivePlayerOnline(player: PlayerRecord): boolean {
+function isLivePlayerOnline(
+  player: PlayerRecord,
+  heartbeatMs?: number
+): boolean {
   if (player.isBot) return true;
-  if (player.releasedByTeacher || !player.connected) return false;
-  const lastMs = Date.parse(player.lastActiveAt);
-  if (!Number.isFinite(lastMs)) return player.connected;
-  return Date.now() - lastMs < ONLINE_HEARTBEAT_TTL_MS;
-}
-
-function withFreshOnlineFlag(player: PlayerRecord): PlayerRecord {
-  const online = isLivePlayerOnline(player);
-  return player.connected === online ? player : { ...player, connected: online };
+  if (player.releasedByTeacher) return false;
+  const parsedLast = Date.parse(player.lastActiveAt);
+  const effectiveMs = Math.max(
+    Number.isFinite(parsedLast) ? parsedLast : 0,
+    heartbeatMs ?? 0
+  );
+  if (effectiveMs <= 0) return player.connected;
+  // On local WS / unit tests where player.connected was explicitly set false (e.g. ws close),
+  // only override to online if a newer HTTP heartbeat arrived after lastActiveAt!
+  if (!player.connected && (!heartbeatMs || heartbeatMs <= parsedLast)) {
+    return false;
+  }
+  return Date.now() - effectiveMs < ONLINE_HEARTBEAT_TTL_MS;
 }
 
 export class RoomStore {
@@ -146,7 +160,11 @@ export class RoomStore {
   private persistPath: string | null;
   private backupsDir: string | null;
   private memoryBackups: Map<string, StoredRoomBackup> = new Map();
-  private dirtyForCloud = false;
+  private heartbeats: Map<string, number> = new Map();
+  private dirtyRooms: Set<string> = new Set();
+  private deletedRooms: Set<string> = new Set();
+  private dirtyHeartbeats: Map<string, number> = new Map();
+  private dirtyBackups: Set<string> = new Set();
 
   constructor(persistPath: string | null = null, backupsDir?: string | null) {
     this.persistPath = persistPath;
@@ -163,6 +181,16 @@ export class RoomStore {
       });
     }
     this.ensureSingleActiveDefault();
+    // Clear constructor's initial dirty marks until real mutations or empty KV bootstrap
+    this.dirtyRooms.clear();
+  }
+
+  private withFreshOnline(player: PlayerRecord): PlayerRecord {
+    const hb = this.heartbeats.get(`${player.roomCode}:${player.id}`);
+    const online = isLivePlayerOnline(player, hb);
+    return player.connected === online
+      ? player
+      : { ...player, connected: online };
   }
 
   getStorageMode(): 'cloud-kv' | 'serverless-tmp' | 'local-disk' {
@@ -173,67 +201,119 @@ export class RoomStore {
 
   async hydrateFromCloudKv(): Promise<void> {
     if (!isCloudKvConfigured()) return;
-    const [cloudRooms, cloudBackups] = await Promise.all([
-      kvGetJson<Record<string, RoomData>>(CLOUD_KV_ROOMS_KEY),
-      kvGetJson<Record<string, StoredRoomBackup>>(CLOUD_KV_BACKUPS_KEY),
+    const [roomsHash, hbHash, backupsHash] = await Promise.all([
+      kvHGetAll(CLOUD_KV_ROOMS_HASH),
+      kvHGetAll(CLOUD_KV_HEARTBEATS_HASH),
+      kvHGetAll(CLOUD_KV_BACKUPS_HASH),
     ]);
 
-    if (cloudRooms && Object.keys(cloudRooms).length > 0) {
+    if (hbHash) {
+      this.heartbeats.clear();
+      for (const [k, v] of Object.entries(hbHash)) {
+        const ms = Number(v);
+        if (Number.isFinite(ms) && ms > 0) {
+          this.heartbeats.set(k, ms);
+        }
+      }
+    }
+
+    if (roomsHash && Object.keys(roomsHash).length > 0) {
       this.rooms.clear();
-      for (const [code, data] of Object.entries(cloudRooms)) {
-        const waitForHostStart = Boolean(data.waitForHostStart);
-        const rawLocked = String(data.lockedCategory || '');
-        this.rooms.set(code, {
-          ...data,
-          lockedCategory: isValidCategory(rawLocked) ? rawLocked : null,
-          isActiveDefault: Boolean(data.isActiveDefault),
-          isRehearsal:
-            Boolean(data.isRehearsal) || code === REHEARSAL_ROOM_CODE,
-          waitForHostStart,
-          hostMatchStarted: waitForHostStart
-            ? Boolean(data.hostMatchStarted)
-            : true,
-          stationLockEnabled:
-            data.stationLockEnabled === undefined
-              ? true
-              : Boolean(data.stationLockEnabled),
-          heatNumber: Math.max(1, Number(data.heatNumber || 1)),
-          players: data.players ?? {},
-          recentActivity: data.recentActivity ?? [],
+      for (const [code, rawJson] of Object.entries(roomsHash)) {
+        try {
+          const data = JSON.parse(rawJson) as RoomData;
+          const waitForHostStart = Boolean(data.waitForHostStart);
+          const rawLocked = String(data.lockedCategory || '');
+          this.rooms.set(code, {
+            ...data,
+            lockedCategory: isValidCategory(rawLocked) ? rawLocked : null,
+            isActiveDefault: Boolean(data.isActiveDefault),
+            isRehearsal:
+              Boolean(data.isRehearsal) || code === REHEARSAL_ROOM_CODE,
+            waitForHostStart,
+            hostMatchStarted: waitForHostStart
+              ? Boolean(data.hostMatchStarted)
+              : true,
+            stationLockEnabled:
+              data.stationLockEnabled === undefined
+                ? true
+                : Boolean(data.stationLockEnabled),
+            heatNumber: Math.max(1, Number(data.heatNumber || 1)),
+            players: data.players ?? {},
+            recentActivity: data.recentActivity ?? [],
+          });
+        } catch {
+          // Ignore malformed field
+        }
+      }
+      if (!this.rooms.has(DEFAULT_ROOM_CODE)) {
+        this.createRoom(DEFAULT_ROOM_CODE, 'STEAM Robotics Main Arena', {
+          setActiveDefault: false,
         });
       }
       this.ensureSingleActiveDefault();
-      this.dirtyForCloud = false;
+      this.dirtyRooms.clear();
+    } else if (roomsHash && Object.keys(roomsHash).length === 0) {
+      // Bootstrap initial STEAM-101 room into empty Cloud KV once
+      const def = this.rooms.get(DEFAULT_ROOM_CODE);
+      if (def) {
+        await kvHSet(
+          CLOUD_KV_ROOMS_HASH,
+          DEFAULT_ROOM_CODE,
+          JSON.stringify(def)
+        );
+      }
     }
 
-    if (cloudBackups) {
+    if (backupsHash) {
       this.memoryBackups.clear();
-      for (const [bid, item] of Object.entries(cloudBackups)) {
-        this.memoryBackups.set(bid, item);
+      for (const [bid, rawJson] of Object.entries(backupsHash)) {
+        try {
+          const item = JSON.parse(rawJson) as StoredRoomBackup;
+          this.memoryBackups.set(bid, item);
+        } catch {
+          // Ignore malformed backup
+        }
       }
+      this.dirtyBackups.clear();
     }
   }
 
-  async flushToCloudKv(force = false): Promise<void> {
-    if (!isCloudKvConfigured() || (!this.dirtyForCloud && !force)) return;
-    const roomsObj: Record<string, RoomData> = {};
-    for (const [code, room] of this.rooms.entries()) {
-      roomsObj[code] = room;
-    }
-    const backupsObj: Record<string, StoredRoomBackup> = {};
-    // Keep most recent 25 backups in KV to stay well under Redis item limits
-    const sortedBackups = Array.from(this.memoryBackups.values())
-      .sort((a, b) => b.meta.createdAt.localeCompare(a.meta.createdAt))
-      .slice(0, 25);
-    for (const item of sortedBackups) {
-      backupsObj[item.meta.backupId] = item;
-    }
+  async flushToCloudKv(): Promise<void> {
+    if (!isCloudKvConfigured()) return;
+    const ops: Array<Promise<void>> = [];
 
-    await Promise.all([
-      kvSetJson(CLOUD_KV_ROOMS_KEY, roomsObj),
-      kvSetJson(CLOUD_KV_BACKUPS_KEY, backupsObj),
-    ]);
-    this.dirtyForCloud = false;
+    for (const delCode of this.deletedRooms) {
+      ops.push(kvHDel(CLOUD_KV_ROOMS_HASH, delCode));
+    }
+    this.deletedRooms.clear();
+
+    for (const roomCode of this.dirtyRooms) {
+      const room = this.rooms.get(roomCode);
+      if (room) {
+        ops.push(
+          kvHSet(CLOUD_KV_ROOMS_HASH, roomCode, JSON.stringify(room))
+        );
+      }
+    }
+    this.dirtyRooms.clear();
+
+    for (const [hbKey, hbMs] of this.dirtyHeartbeats.entries()) {
+      ops.push(kvHSet(CLOUD_KV_HEARTBEATS_HASH, hbKey, String(hbMs)));
+    }
+    this.dirtyHeartbeats.clear();
+
+    for (const bid of this.dirtyBackups) {
+      const item = this.memoryBackups.get(bid);
+      if (item) {
+        ops.push(kvHSet(CLOUD_KV_BACKUPS_HASH, bid, JSON.stringify(item)));
+      }
+    }
+    this.dirtyBackups.clear();
+
+    if (ops.length > 0) {
+      await Promise.all(ops);
+    }
   }
 
   private ensureSingleActiveDefault(): void {
@@ -311,8 +391,14 @@ export class RoomStore {
     }
   }
 
-  private saveToDisk(): void {
-    this.dirtyForCloud = true;
+  private saveToDisk(changedRoomCode?: string): void {
+    if (changedRoomCode) {
+      this.dirtyRooms.add(normalizeRoomCode(changedRoomCode));
+    } else {
+      for (const code of this.rooms.keys()) {
+        this.dirtyRooms.add(code);
+      }
+    }
     if (!this.persistPath) return;
     try {
       const dir = path.dirname(this.persistPath);
@@ -425,7 +511,7 @@ export class RoomStore {
     }
 
     this.ensureSingleActiveDefault();
-    this.saveToDisk();
+    this.saveToDisk(roomCode);
     return this.rooms.get(roomCode)!;
   }
 
@@ -472,7 +558,9 @@ export class RoomStore {
 
   listRooms(): RoomSummaryItem[] {
     return Array.from(this.rooms.values()).map((r) => {
-      const players = Object.values(r.players).map(withFreshOnlineFlag);
+      const players = Object.values(r.players).map((p) =>
+        this.withFreshOnline(p)
+      );
       const onlineCount = players.filter((p) => p.connected).length;
       const needingHelpCount = players.filter(
         (p) => evaluatePlayerHelp(p).needsHelp
@@ -483,6 +571,7 @@ export class RoomStore {
         playerCount: players.length,
         onlineCount,
         needingHelpCount,
+        heatNumber: r.heatNumber,
         lockedCategory: r.lockedCategory,
         createdAt: r.createdAt,
         isActiveDefault: r.isActiveDefault,
@@ -496,28 +585,51 @@ export class RoomStore {
   touchPlayerHeartbeat(
     roomCodeInput: string,
     playerId: string
-  ): { stationReleased: boolean } {
+  ): { stationReleased: boolean; coldNodeMiss?: boolean } {
     const code = normalizeRoomCode(roomCodeInput);
     const room = this.rooms.get(code);
-    if (!room) return { stationReleased: true };
+    if (!room) {
+      if (this.getStorageMode() === 'serverless-tmp') {
+        return { stationReleased: false, coldNodeMiss: true };
+      }
+      return { stationReleased: true };
+    }
     const existing = room.players[playerId];
-    if (!existing || existing.releasedByTeacher) {
+    if (!existing) {
+      if (
+        this.getStorageMode() === 'serverless-tmp' &&
+        !room.lastResetAt &&
+        Object.keys(room.players).length === 0
+      ) {
+        return { stationReleased: false, coldNodeMiss: true };
+      }
+      return { stationReleased: true };
+    }
+    if (existing.releasedByTeacher) {
       return { stationReleased: true };
     }
 
     const nowMs = Date.now();
-    const prevMs = Date.parse(existing.lastActiveAt);
-    if (!existing.connected || !Number.isFinite(prevMs) || nowMs - prevMs > 8000) {
-      const updated: PlayerRecord = {
-        ...existing,
-        connected: true,
-        lastActiveAt: new Date(nowMs).toISOString(),
-      };
-      this.rooms.set(code, {
-        ...room,
-        players: { ...room.players, [playerId]: updated },
-      });
-      this.saveToDisk();
+    const hbKey = `${code}:${playerId}`;
+    const prevHb = this.heartbeats.get(hbKey) ?? Date.parse(existing.lastActiveAt);
+    this.heartbeats.set(hbKey, nowMs);
+
+    if (!Number.isFinite(prevHb) || nowMs - prevHb > 6000 || !existing.connected) {
+      this.dirtyHeartbeats.set(hbKey, nowMs);
+      // Only write room JSON locally when Cloud KV is NOT active — on Cloud KV,
+      // heartbeats live in their own atomic Redis hash so they NEVER overwrite room flags!
+      if (!isCloudKvConfigured()) {
+        const updated: PlayerRecord = {
+          ...existing,
+          connected: true,
+          lastActiveAt: new Date(nowMs).toISOString(),
+        };
+        this.rooms.set(code, {
+          ...room,
+          players: { ...room.players, [playerId]: updated },
+        });
+        this.saveToDisk(code);
+      }
     }
     return { stationReleased: false };
   }
@@ -591,7 +703,7 @@ export class RoomStore {
         players: { ...room.players, [updated.id]: updated },
       };
       this.rooms.set(room.roomCode, nextRoom);
-      this.saveToDisk();
+      this.saveToDisk(room.roomCode);
       return { room: nextRoom, player: updated };
     }
 
@@ -632,7 +744,7 @@ export class RoomStore {
       ),
     };
     this.rooms.set(room.roomCode, nextRoom);
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
     return { room: nextRoom, player };
   }
 
@@ -668,7 +780,7 @@ export class RoomStore {
       ...room,
       players: { ...room.players, [playerId]: updated },
     });
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
   }
 
   updateLiveTelemetry(params: {
@@ -752,6 +864,7 @@ export class RoomStore {
         MAX_ACTIVITY_ITEMS
       ),
     });
+    this.dirtyRooms.add(room.roomCode);
   }
 
   setConnectionState(
@@ -950,7 +1063,7 @@ export class RoomStore {
       ),
     };
     this.rooms.set(room.roomCode, nextRoom);
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
 
     return {
       player: updatedPlayer,
@@ -968,7 +1081,7 @@ export class RoomStore {
 
     for (const r of publicRooms) {
       for (const p of Object.values(r.players)) {
-        allPlayers.push(withFreshOnlineFlag(p));
+        allPlayers.push(this.withFreshOnline(p));
       }
       for (const ev of r.recentActivity) {
         if (!ev.adminOnly) {
@@ -1012,7 +1125,9 @@ export class RoomStore {
       return this.getMultiRoomSnapshot(lanUrls);
     }
     const room = this.getOrCreateRoom(norm);
-    const players = Object.values(room.players).map(withFreshOnlineFlag);
+    const players = Object.values(room.players).map((p) =>
+      this.withFreshOnline(p)
+    );
     const leaderboard = buildLeaderboardEntries(players);
 
     return {
@@ -1059,7 +1174,9 @@ export class RoomStore {
     liveEvents: ActivityEvent[];
     lanUrls: string[];
   }): AdminMonitorSnapshot {
-    const freshPlayers = params.playerList.map(withFreshOnlineFlag);
+    const freshPlayers = params.playerList.map((p) =>
+      this.withFreshOnline(p)
+    );
     const leaderboard = buildLeaderboardEntries(freshPlayers);
     // Map by composite roomCode+id so multi-room demo bots with same bot id don't collide!
     const playerByKey = new Map(
@@ -1264,7 +1381,7 @@ export class RoomStore {
       stationLockEnabled: enabled,
     };
     this.rooms.set(room.roomCode, nextRoom);
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
     return nextRoom;
   }
 
@@ -1312,7 +1429,7 @@ export class RoomStore {
       recentActivity: events.slice(0, MAX_ACTIVITY_ITEMS),
     };
     this.rooms.set(room.roomCode, nextRoom);
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
     return nextRoom;
   }
 
@@ -1359,7 +1476,7 @@ export class RoomStore {
       ),
     };
     this.rooms.set(room.roomCode, nextRoom);
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
     return nextRoom;
   }
 
@@ -1391,7 +1508,7 @@ export class RoomStore {
       players: nextPlayers,
     };
     this.rooms.set(room.roomCode, nextRoom);
-    this.saveToDisk();
+    this.saveToDisk(room.roomCode);
     return nextRoom;
   }
 
@@ -1431,7 +1548,7 @@ export class RoomStore {
 
     const clonedRoom: RoomData = JSON.parse(JSON.stringify(room)) as RoomData;
     this.memoryBackups.set(backupId, { meta, roomData: clonedRoom, csv });
-    this.dirtyForCloud = true;
+    this.dirtyBackups.add(backupId);
 
     if (this.backupsDir) {
       fs.mkdirSync(this.backupsDir, { recursive: true });
@@ -1622,6 +1739,7 @@ export class RoomStore {
     const code = normalizeRoomCode(roomCodeInput);
     const existing = this.rooms.get(code);
     const waitForHostStart = Boolean(existing?.waitForHostStart);
+    const now = new Date().toISOString();
     const room: RoomData = {
       roomCode: code,
       roomName: (
@@ -1629,9 +1747,9 @@ export class RoomStore {
         existing?.roomName ||
         `STEAM Arena ${code}`
       ).slice(0, 60),
-      createdAt: new Date().toISOString(),
+      createdAt: now,
       competitionStatus: 'active',
-      competitionStartedAt: new Date().toISOString(),
+      competitionStartedAt: now,
       lockedCategory: existing?.lockedCategory ?? null,
       isActiveDefault: Boolean(existing?.isActiveDefault),
       isRehearsal: Boolean(existing?.isRehearsal) || code === REHEARSAL_ROOM_CODE,
@@ -1639,12 +1757,13 @@ export class RoomStore {
       hostMatchStarted: !waitForHostStart,
       stationLockEnabled: true,
       heatNumber: 1,
+      lastResetAt: now,
       players: {},
       recentActivity: [],
     };
     this.rooms.set(code, room);
     this.ensureSingleActiveDefault();
-    this.saveToDisk();
+    this.saveToDisk(code);
     return this.rooms.get(code)!;
   }
 
@@ -1662,6 +1781,8 @@ export class RoomStore {
     }
     const backup = this.createRoomBackup(code, 'pre-delete');
     this.rooms.delete(code);
+    this.dirtyRooms.delete(code);
+    this.deletedRooms.add(code);
     this.ensureSingleActiveDefault();
     this.saveToDisk();
     return {

@@ -26,6 +26,7 @@ import {
 import {
   fetchAdminGuides,
   fetchAdminMonitor,
+  fetchRooms,
   getCsvExportUrl,
   loginAdmin,
   releaseAllStationsNextHeat,
@@ -147,6 +148,7 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
 
   // Extra safety confirmation modal state for Release All Stations
   const [releaseModalOpen, setReleaseModalOpen] = useState(false);
+  const [releaseTargetRoom, setReleaseTargetRoom] = useState<string>(roomCode);
   const [releaseConfirmText, setReleaseConfirmText] = useState('');
   const [releasingAll, setReleasingAll] = useState(false);
   const [releaseError, setReleaseError] = useState<string | null>(null);
@@ -369,6 +371,30 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
         </div>
       </div>
 
+      {/* Prominent Vercel Multi-Instance Redis Setup Guide when Cloud KV is not yet attached */}
+      {monitorData?.storageMode === 'serverless-tmp' && (
+        <div className="vercel-kv-warning-banner no-print" role="status">
+          <AlertTriangle size={20} className="vercel-kv-warn-icon" />
+          <div>
+            <strong>
+              Action Required on Vercel for Multi-Device Start Signal &amp; Live
+              Sync:
+            </strong>
+            <p>
+              Your Vercel deployment is currently running without shared Cloud
+              Redis (<code>serverless-tmp</code>), so separate serverless
+              instances cannot share the <strong>Start Match</strong> signal
+              across player devices. Fix in 30 seconds (Free):{' '}
+              <strong>
+                Vercel Dashboard → Storage → Create Database → Upstash for Redis
+                (Free) → Connect to Project → Redeploy
+              </strong>
+              .
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Admin Room Switcher + Sub-Tabs */}
       <div className="admin-top-controls-row no-print">
         <div className="admin-subtabs">
@@ -523,6 +549,7 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                   type="button"
                   className="btn-primary"
                   onClick={() => {
+                    setReleaseTargetRoom(roomCode);
                     setReleaseConfirmText('');
                     setReleaseError(null);
                     setReleaseModalOpen(true);
@@ -533,6 +560,68 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                     Release All Stations for Next Heat (Keep All Scores)
                   </span>
                 </button>
+              </div>
+            </section>
+          )}
+
+          {/* Multi-Room Quick Match Start & Next-Heat Release Bar when viewing All Links */}
+          {isMultiRoom && activeNonRehearsalRooms.length > 0 && (
+            <section className="multiroom-quick-bar no-print">
+              <div className="multiroom-quick-head">
+                <Globe size={16} />
+                <strong>
+                  Simultaneous Link Controls — Start Match or Release Next Heat
+                  Per Link:
+                </strong>
+              </div>
+              <div className="multiroom-quick-list">
+                {activeNonRehearsalRooms.map((r) => (
+                  <div key={r.roomCode} className="multiroom-quick-item">
+                    <span className="code-tag">{r.roomCode}</span>
+                    <span className="heat-badge">
+                      HEAT #{r.heatNumber || 1}
+                    </span>
+                    <span className="multiroom-quick-meta">
+                      {r.playerCount} coders
+                    </span>
+                    {r.waitForHostStart && !r.hostMatchStarted && adminToken && (
+                      <button
+                        type="button"
+                        className="mini-action-btn primary"
+                        onClick={async () => {
+                          const res = await setHostStartGate(
+                            r.roomCode,
+                            { hostMatchStarted: true },
+                            adminToken
+                          );
+                          const multiMon = await fetchAdminMonitor(
+                            ALL_ROOMS_CODE,
+                            adminToken
+                          );
+                          setMonitorData(multiMon);
+                          onSyncState({
+                            rooms: res.rooms,
+                            monitor: multiMon,
+                          });
+                        }}
+                      >
+                        <Play size={12} /> Start Match
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="mini-action-btn release-btn"
+                      onClick={() => {
+                        setReleaseTargetRoom(r.roomCode);
+                        setReleaseConfirmText('');
+                        setReleaseError(null);
+                        setReleaseModalOpen(true);
+                      }}
+                    >
+                      <RefreshCw size={12} /> Release Heat
+                    </button>
+                  </div>
+                ))}
               </div>
             </section>
           )}
@@ -776,37 +865,54 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                                 >
                                   <FileBarChart2 size={13} /> Report
                                 </button>
-                                {!item.entry.isBot && item.entry.connected && (
-                                  <button
-                                    type="button"
-                                    className="mini-action-btn release-btn"
-                                    title="Release this student's tablet/laptop back to the Lobby for the next player (keeps score)"
-                                    onClick={async () => {
-                                      if (!adminToken) return;
-                                      const res =
-                                        await releaseSinglePlayerStation({
-                                          roomCode: item.entry.roomCode,
-                                          playerId: item.entry.playerId,
-                                          removeRecord: false,
-                                          adminToken,
-                                        });
-                                      if (isMultiRoom) {
-                                        const multiMon =
-                                          await fetchAdminMonitor(
-                                            ALL_ROOMS_CODE,
-                                            adminToken
-                                          );
-                                        setMonitorData(multiMon);
-                                        onMonitorUpdated?.(multiMon);
-                                      } else {
-                                        setMonitorData(res.monitor);
-                                        onMonitorUpdated?.(res.monitor);
-                                      }
-                                    }}
-                                  >
-                                    <LogOut size={12} /> Release
-                                  </button>
-                                )}
+                                {!item.entry.isBot &&
+                                  (!item.entry.releasedByTeacher ? (
+                                    <button
+                                      type="button"
+                                      className="mini-action-btn release-btn"
+                                      title="Release this student's tablet/laptop back to the Lobby for the next player (keeps score)"
+                                      onClick={async () => {
+                                        if (!adminToken) return;
+                                        const res =
+                                          await releaseSinglePlayerStation({
+                                            roomCode: item.entry.roomCode,
+                                            playerId: item.entry.playerId,
+                                            removeRecord: false,
+                                            adminToken,
+                                          });
+                                        const roomsRes =
+                                          await fetchRooms(adminToken);
+                                        if (isMultiRoom) {
+                                          const multiMon =
+                                            await fetchAdminMonitor(
+                                              ALL_ROOMS_CODE,
+                                              adminToken
+                                            );
+                                          setMonitorData(multiMon);
+                                          onSyncState({
+                                            rooms: roomsRes.rooms,
+                                            monitor: multiMon,
+                                          });
+                                        } else {
+                                          setMonitorData(res.monitor);
+                                          onSyncState({
+                                            rooms: roomsRes.rooms,
+                                            monitor: res.monitor,
+                                            snapshot: res.snapshot,
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      <LogOut size={12} /> Release
+                                    </button>
+                                  ) : (
+                                    <span
+                                      className="concept-chip-mini"
+                                      title="Station already released back to Lobby (score preserved)"
+                                    >
+                                      Released
+                                    </span>
+                                  ))}
                               </div>
                             </td>
                           </tr>
@@ -1019,7 +1125,16 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
             <div className="modal-header-row">
               <div className="host-modal-title">
                 <AlertTriangle size={20} className="warn-icon-magenta" />
-                <h2>Confirm Release All Stations (Heat #{(monitorData.heatNumber || 1) + 1})</h2>
+                <h2>
+                  Confirm Release All Stations ({releaseTargetRoom} → Heat #
+                  {(
+                    rooms.find((r) => r.roomCode === releaseTargetRoom)
+                      ?.heatNumber ||
+                    monitorData.heatNumber ||
+                    1
+                  ) + 1}
+                  )
+                </h2>
               </div>
               <button
                 type="button"
@@ -1036,10 +1151,19 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                 This will immediately return{' '}
                 <strong>
                   all connected student tablets &amp; laptops in Room{' '}
-                  {roomCode}
+                  {releaseTargetRoom}
                 </strong>{' '}
                 back to the Join Lobby for{' '}
-                <strong>Heat #{(monitorData.heatNumber || 1) + 1}</strong>.
+                <strong>
+                  Heat #
+                  {(
+                    rooms.find((r) => r.roomCode === releaseTargetRoom)
+                      ?.heatNumber ||
+                    monitorData.heatNumber ||
+                    1
+                  ) + 1}
+                </strong>
+                .
               </p>
               <p className="release-safe-note">
                 ✓ All previous players&apos; scores, rankings, and standing
@@ -1060,12 +1184,29 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                 setReleaseError(null);
                 try {
                   const res = await releaseAllStationsNextHeat(
-                    roomCode,
+                    releaseTargetRoom,
                     releaseConfirmText.trim(),
                     adminToken
                   );
-                  setMonitorData(res.monitor);
-                  onMonitorUpdated?.(res.monitor);
+                  const roomsRes = await fetchRooms(adminToken);
+                  if (isMultiRoom) {
+                    const multiMon = await fetchAdminMonitor(
+                      ALL_ROOMS_CODE,
+                      adminToken
+                    );
+                    setMonitorData(multiMon);
+                    onSyncState({
+                      rooms: roomsRes.rooms,
+                      monitor: multiMon,
+                    });
+                  } else {
+                    setMonitorData(res.monitor);
+                    onSyncState({
+                      rooms: roomsRes.rooms,
+                      monitor: res.monitor,
+                      snapshot: res.snapshot,
+                    });
+                  }
                   setReleaseModalOpen(false);
                   setReleaseConfirmText('');
                 } catch (err) {
@@ -1118,7 +1259,12 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                   <span>
                     {releasingAll
                       ? 'Releasing Stations...'
-                      : `Release All Stations → Heat #${(monitorData.heatNumber || 1) + 1}`}
+                      : `Release ${releaseTargetRoom} → Heat #${
+                          (rooms.find((r) => r.roomCode === releaseTargetRoom)
+                            ?.heatNumber ||
+                            monitorData.heatNumber ||
+                            1) + 1
+                        }`}
                   </span>
                 </button>
               </div>
