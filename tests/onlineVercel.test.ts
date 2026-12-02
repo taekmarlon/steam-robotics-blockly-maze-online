@@ -7,6 +7,11 @@ import {
 } from '../server/auth';
 import { RoomStore } from '../server/roomStore';
 import {
+  applyLocalAttemptToPlayer,
+  buildCompactPlayerBackup,
+  mergePlayerRecordsMonotonic,
+} from '../src/shared/playerMerge';
+import {
   isVercelProtectedPreviewHost,
   pickPreferredPublicOrigin,
   stripVercelProtectedSuffix,
@@ -248,6 +253,102 @@ describe('Online / Vercel Serverless Compatibility', () => {
       expect(snapC.playerCount).toBe(1);
       expect(snapC.leaderboard[0].name).toBe('lonv');
       expect(snapC.leaderboard[0].levelsCompleted).toBe(1);
+    } finally {
+      if (prevVercel === undefined) {
+        delete process.env.VERCEL;
+      } else {
+        process.env.VERCEL = prevVercel;
+      }
+    }
+  });
+
+  it('never loses completed levels 1..8 or earned points when requests bounce between two containers that both already saw the player', () => {
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      const containerA = new RoomStore(null);
+      const containerB = new RoomStore(null);
+
+      // Player ggyh joins on Container B first (so Container B ALREADY has ggyh with 0 solved levels!)
+      const joinedOnB = containerB.joinPlayer({
+        roomCode: 'MON-CUP1-2',
+        name: 'ggyh',
+        avatar: '🤖',
+        category: 'grade12',
+        requireExistingRoom: false,
+      });
+      let clientPlayer = joinedOnB.player;
+
+      // Bounce Levels 1..8 across Container A and Container B (L1,L2 on A; L3 on B; L4..L7 on A; L8 on B)
+      const targetForLevel = (lvl: number) =>
+        lvl === 3 || lvl === 8 ? containerB : containerA;
+
+      let expectedSum = 0;
+      for (let lvl = 1; lvl <= 8; lvl++) {
+        const store = targetForLevel(lvl);
+        // Simulate POST /attempt: merge pre-attempt backup, record attempt, merge response on client
+        store.rehydratePlayerOnColdNode(
+          'MON-CUP1-2',
+          buildCompactPlayerBackup(clientPlayer),
+          { lockedCategory: 'grade12' }
+        );
+        const localApplied = applyLocalAttemptToPlayer(clientPlayer, {
+          levelNumber: lvl,
+          passed: true,
+          optimal: true,
+          blocksUsed: 3,
+          durationMs: 10_000,
+          hintsUsed: 0,
+          code: 'moveForward();',
+        });
+        const serverRes = store.recordLevelAttempt({
+          roomCode: 'MON-CUP1-2',
+          playerId: clientPlayer.id,
+          levelNumber: lvl,
+          passed: true,
+          optimal: true,
+          blocksUsed: 3,
+          durationMs: 10_000,
+          hintsUsed: 0,
+          code: 'moveForward();',
+        });
+        expectedSum += serverRes.levelPoints;
+        clientPlayer = mergePlayerRecordsMonotonic(
+          localApplied.player,
+          serverRes.player,
+          true
+        ).player;
+      }
+
+      // Client must show ALL 8 levels (1..8) as optimal with zero white gaps!
+      for (let lvl = 1; lvl <= 8; lvl++) {
+        expect(clientPlayer.levels[lvl].status).toBe('optimal');
+        expect(clientPlayer.levels[lvl].pointsEarned).toBeGreaterThan(150);
+      }
+
+      // Sync Container A too (simulating 1.4s /api/sync poll)
+      containerA.rehydratePlayerOnColdNode(
+        'MON-CUP1-2',
+        buildCompactPlayerBackup(clientPlayer),
+        { lockedCategory: 'grade12' }
+      );
+
+      // BOTH Container A and Container B (Admin Heatmap & Leaderboard) must report 8/20 optimal & exact 8-level sum!
+      const monA = containerA.getAdminMonitorSnapshot('MON-CUP1-2', []);
+      const monB = containerB.getAdminMonitorSnapshot('MON-CUP1-2', []);
+
+      expect(monB.players[0].entry.levelsCompleted).toBe(8);
+      expect(monB.players[0].entry.optimalCount).toBe(8);
+      expect(monB.players[0].entry.totalPoints).toBe(expectedSum);
+      expect(monB.players[0].levelStatuses.slice(0, 8)).toEqual(
+        Array(8).fill('optimal')
+      );
+
+      expect(monA.players[0].entry.levelsCompleted).toBe(8);
+      expect(monA.players[0].entry.totalPoints).toBe(expectedSum);
+      expect(monA.players[0].levelStatuses.slice(0, 8)).toEqual(
+        Array(8).fill('optimal')
+      );
     } finally {
       if (prevVercel === undefined) {
         delete process.env.VERCEL;

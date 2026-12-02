@@ -455,6 +455,7 @@ export function createArenaApp(options?: {
         roomName,
         lockedCategory,
         waitForHostStart,
+        playerBackup,
       } = req.body ?? {};
       if (typeof name !== 'string' || !name.trim()) {
         res.status(400).json({ error: 'Player name is required' });
@@ -472,7 +473,7 @@ export function createArenaApp(options?: {
           ? lockedCategory
           : null;
 
-      const { room, player } = store.joinPlayer({
+      let { room, player } = store.joinPlayer({
         roomCode: req.params.code,
         name,
         avatar: typeof avatar === 'string' ? avatar : '🤖',
@@ -486,6 +487,18 @@ export function createArenaApp(options?: {
         waitForHostStart:
           typeof waitForHostStart === 'boolean' ? waitForHostStart : undefined,
       });
+
+      if (playerBackup && typeof playerBackup === 'object') {
+        store.rehydratePlayerOnColdNode(room.roomCode, {
+          ...playerBackup,
+          id: player.id,
+        });
+        const refreshedRoom = store.getOrCreateRoom(room.roomCode);
+        if (refreshedRoom.players[player.id]) {
+          player = refreshedRoom.players[player.id];
+          room = refreshedRoom;
+        }
+      }
 
       hooks.onBroadcastRoom?.(room.roomCode);
       res.json({

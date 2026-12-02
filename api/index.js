@@ -3018,6 +3018,111 @@ function getLevel(category, levelNumber) {
   return found;
 }
 
+// src/shared/playerMerge.ts
+var STATUS_RANK = {
+  not_started: 0,
+  attempted: 1,
+  passed: 2,
+  optimal: 3
+};
+function isValidStatus(val) {
+  return val === "not_started" || val === "attempted" || val === "passed" || val === "optimal";
+}
+function mergeLevelProgressMonotonic(base, incoming) {
+  if (!incoming || typeof incoming !== "object") {
+    return { merged: base, changed: false };
+  }
+  const lvlNum = base.levelNumber;
+  const incStatus = isValidStatus(incoming.status) ? incoming.status : "not_started";
+  const baseRank = STATUS_RANK[base.status];
+  const incRank = STATUS_RANK[incStatus];
+  const mergedStatus = incRank > baseRank ? incStatus : base.status;
+  const minPointsForSolved = 100 + lvlNum * 5;
+  const maxLegalPointsForLevel = 200 + lvlNum * 5;
+  const rawIncPoints = typeof incoming.pointsEarned === "number" && Number.isFinite(incoming.pointsEarned) ? Math.max(0, Math.min(maxLegalPointsForLevel, Math.floor(incoming.pointsEarned))) : 0;
+  let mergedPoints = Math.max(base.pointsEarned, rawIncPoints);
+  if ((mergedStatus === "passed" || mergedStatus === "optimal") && mergedPoints < minPointsForSolved) {
+    mergedPoints = mergedStatus === "optimal" ? minPointsForSolved + 50 : minPointsForSolved;
+  }
+  if (mergedStatus === "not_started" || mergedStatus === "attempted") {
+    mergedPoints = 0;
+  }
+  const rawIncAttempts = typeof incoming.attempts === "number" && Number.isFinite(incoming.attempts) ? Math.max(0, Math.min(999, Math.floor(incoming.attempts))) : 0;
+  let mergedAttempts = Math.max(base.attempts, rawIncAttempts);
+  if ((mergedStatus === "passed" || mergedStatus === "optimal" || mergedStatus === "attempted") && mergedAttempts < 1) {
+    mergedAttempts = 1;
+  }
+  const rawIncHints = typeof incoming.hintsUsed === "number" && Number.isFinite(incoming.hintsUsed) ? Math.max(0, Math.min(99, Math.floor(incoming.hintsUsed))) : 0;
+  const mergedHints = Math.max(base.hintsUsed, rawIncHints);
+  const incBlocks = typeof incoming.bestBlocks === "number" && Number.isFinite(incoming.bestBlocks) && incoming.bestBlocks > 0 ? Math.floor(incoming.bestBlocks) : null;
+  const mergedBestBlocks = base.bestBlocks !== null && incBlocks !== null ? Math.min(base.bestBlocks, incBlocks) : base.bestBlocks ?? incBlocks;
+  const incTime = typeof incoming.bestTimeMs === "number" && Number.isFinite(incoming.bestTimeMs) && incoming.bestTimeMs > 0 ? Math.floor(incoming.bestTimeMs) : null;
+  const mergedBestTimeMs = base.bestTimeMs !== null && incTime !== null ? Math.min(base.bestTimeMs, incTime) : base.bestTimeMs ?? incTime;
+  const incCode = typeof incoming.lastCode === "string" ? incoming.lastCode.slice(0, 4e3) : "";
+  const mergedCode = incRank > baseRank && incCode ? incCode : base.lastCode || incCode;
+  const incCompletedAt = typeof incoming.completedAt === "string" && incoming.completedAt ? incoming.completedAt : null;
+  const mergedCompletedAt = base.completedAt || incCompletedAt;
+  const changed = mergedStatus !== base.status || mergedPoints !== base.pointsEarned || mergedAttempts !== base.attempts || mergedHints !== base.hintsUsed || mergedBestBlocks !== base.bestBlocks || mergedBestTimeMs !== base.bestTimeMs || mergedCode !== base.lastCode || mergedCompletedAt !== base.completedAt;
+  if (!changed) {
+    return { merged: base, changed: false };
+  }
+  return {
+    changed: true,
+    merged: {
+      ...base,
+      status: mergedStatus,
+      pointsEarned: mergedPoints,
+      attempts: mergedAttempts,
+      hintsUsed: mergedHints,
+      bestBlocks: mergedBestBlocks,
+      bestTimeMs: mergedBestTimeMs,
+      lastCode: mergedCode,
+      completedAt: mergedCompletedAt
+    }
+  };
+}
+function mergePlayerRecordsMonotonic(base, incoming, preferIncomingCurrentLevel = false) {
+  if (!incoming || typeof incoming !== "object") {
+    return { player: base, levelsChanged: false };
+  }
+  const catDefs = getLevelsForCategory(base.category);
+  const nextLevels = { ...base.levels };
+  let levelsChanged = false;
+  for (const def of catDefs) {
+    const lvl = def.levelNumber;
+    const baseRec = nextLevels[lvl] ?? {
+      levelNumber: lvl,
+      status: "not_started",
+      bestBlocks: null,
+      idealBlocks: def.idealUserBlocks,
+      attempts: 0,
+      hintsUsed: 0,
+      bestTimeMs: null,
+      pointsEarned: 0,
+      lastCode: "",
+      completedAt: null,
+      concept: def.concept
+    };
+    const incRec = incoming.levels?.[lvl];
+    const { merged, changed } = mergeLevelProgressMonotonic(baseRec, incRec);
+    nextLevels[lvl] = merged;
+    if (changed) levelsChanged = true;
+  }
+  const incCurrentLvl = typeof incoming.currentLevel === "number" && Number.isFinite(incoming.currentLevel) ? Math.max(1, Math.min(20, Math.floor(incoming.currentLevel))) : base.currentLevel;
+  const nextCurrentLevel = preferIncomingCurrentLevel ? incCurrentLvl : base.currentLevel;
+  if (!levelsChanged && nextCurrentLevel === base.currentLevel) {
+    return { player: base, levelsChanged: false };
+  }
+  return {
+    levelsChanged,
+    player: {
+      ...base,
+      currentLevel: nextCurrentLevel,
+      levels: nextLevels
+    }
+  };
+}
+
 // src/shared/types.ts
 var ALL_ROOMS_CODE = "ALL-ROOMS";
 
@@ -3904,24 +4009,40 @@ var RoomStore = class {
     });
   }
   /**
-   * Restores a student's active session & solved levels onto a cold `serverless-tmp`
-   * container if that container had not seen the room/player yet (never overrides resets or releases).
+   * Monotonically merges a student's solved levels & points onto this serverless node
+   * (or rehydrates a missing player on a cold `serverless-tmp` container) so completed
+   * levels and points NEVER regress even across multiple containers!
    */
   rehydratePlayerOnColdNode(roomCodeInput, backup, roomHints) {
     if (!backup || typeof backup.id !== "string" || !backup.id.trim()) {
       return false;
     }
-    if (this.getStorageMode() !== "serverless-tmp") {
+    const code = normalizeRoomCode(roomCodeInput);
+    const roomExisted = this.rooms.has(code);
+    if (!roomExisted && this.getStorageMode() !== "serverless-tmp") {
       return false;
     }
-    const code = normalizeRoomCode(roomCodeInput);
     const room = this.getOrCreateRoom(code, roomHints);
-    if (room.lastResetAt) {
+    if (room.lastResetAt && (!backup.joinedAt || backup.joinedAt < room.lastResetAt)) {
       return false;
     }
     const existing = room.players[backup.id];
     if (existing) {
-      return !existing.releasedByTeacher;
+      if (existing.releasedByTeacher) {
+        return false;
+      }
+      const { player: mergedPlayer, levelsChanged } = mergePlayerRecordsMonotonic(existing, backup, false);
+      if (levelsChanged) {
+        this.rooms.set(room.roomCode, {
+          ...room,
+          players: { ...room.players, [mergedPlayer.id]: mergedPlayer }
+        });
+        this.saveToDisk(room.roomCode);
+      }
+      return true;
+    }
+    if (this.getStorageMode() !== "serverless-tmp" || room.lastResetAt) {
+      return false;
     }
     if (!backup.name || !backup.category || !isValidCategory(backup.category)) {
       return false;
@@ -3929,28 +4050,9 @@ var RoomStore = class {
     const cleanName = sanitizePlayerName(backup.name);
     if (!cleanName) return false;
     const enforcedCategory = room.lockedCategory ?? backup.category;
-    const baseLevels = createInitialLevelsMap(enforcedCategory);
-    if (backup.levels && typeof backup.levels === "object") {
-      for (let i = 1; i <= 20; i++) {
-        const src = backup.levels[i];
-        if (src && typeof src === "object") {
-          baseLevels[i] = {
-            ...baseLevels[i],
-            status: src.status === "optimal" || src.status === "passed" || src.status === "attempted" ? src.status : "not_started",
-            bestBlocks: typeof src.bestBlocks === "number" ? src.bestBlocks : null,
-            attempts: typeof src.attempts === "number" ? Math.max(0, Math.floor(src.attempts)) : 0,
-            hintsUsed: typeof src.hintsUsed === "number" ? Math.max(0, Math.floor(src.hintsUsed)) : 0,
-            bestTimeMs: typeof src.bestTimeMs === "number" ? src.bestTimeMs : null,
-            pointsEarned: typeof src.pointsEarned === "number" ? Math.max(0, Math.floor(src.pointsEarned)) : 0,
-            lastCode: typeof src.lastCode === "string" ? src.lastCode.slice(0, 4e3) : "",
-            completedAt: typeof src.completedAt === "string" ? src.completedAt : null
-          };
-        }
-      }
-    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const clampedLvl = typeof backup.currentLevel === "number" ? Math.max(1, Math.min(20, Math.floor(backup.currentLevel))) : 1;
-    const restored = {
+    const seedPlayer = {
       id: backup.id,
       name: cleanName,
       avatar: (backup.avatar || "\u{1F916}").slice(0, 8),
@@ -3962,9 +4064,14 @@ var RoomStore = class {
       currentLevel: clampedLvl,
       joinedAt: typeof backup.joinedAt === "string" ? backup.joinedAt : now,
       lastActiveAt: now,
-      levels: baseLevels,
+      levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(clampedLvl)
     };
+    const { player: restored } = mergePlayerRecordsMonotonic(
+      seedPlayer,
+      backup,
+      true
+    );
     this.rooms.set(room.roomCode, {
       ...room,
       players: { ...room.players, [restored.id]: restored }
@@ -5244,7 +5351,8 @@ function createArenaApp(options) {
         isSessionResume,
         roomName,
         lockedCategory,
-        waitForHostStart
+        waitForHostStart,
+        playerBackup
       } = req.body ?? {};
       if (typeof name !== "string" || !name.trim()) {
         res.status(400).json({ error: "Player name is required" });
@@ -5255,7 +5363,7 @@ function createArenaApp(options) {
         return;
       }
       const validLockedCategory = typeof lockedCategory === "string" && isValidCategory(lockedCategory) ? lockedCategory : null;
-      const { room, player } = store.joinPlayer({
+      let { room, player } = store.joinPlayer({
         roomCode: req.params.code,
         name,
         avatar: typeof avatar === "string" ? avatar : "\u{1F916}",
@@ -5268,6 +5376,17 @@ function createArenaApp(options) {
         lockedCategory: validLockedCategory,
         waitForHostStart: typeof waitForHostStart === "boolean" ? waitForHostStart : void 0
       });
+      if (playerBackup && typeof playerBackup === "object") {
+        store.rehydratePlayerOnColdNode(room.roomCode, {
+          ...playerBackup,
+          id: player.id
+        });
+        const refreshedRoom = store.getOrCreateRoom(room.roomCode);
+        if (refreshedRoom.players[player.id]) {
+          player = refreshedRoom.players[player.id];
+          room = refreshedRoom;
+        }
+      }
       hooks.onBroadcastRoom?.(room.roomCode);
       res.json({
         player,

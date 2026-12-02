@@ -1,3 +1,4 @@
+import { buildCompactPlayerBackup } from '../shared/playerMerge';
 import {
   AdminLevelGuide,
   AdminMonitorSnapshot,
@@ -119,6 +120,7 @@ export async function joinRoom(params: {
   roomName?: string;
   lockedCategory?: GradeCategory | null;
   waitForHostStart?: boolean;
+  playerBackup?: Partial<PlayerRecord>;
 }): Promise<JoinResponse> {
   const res = await fetch(
     `/api/rooms/${encodeURIComponent(params.roomCode)}/join`,
@@ -134,6 +136,7 @@ export async function joinRoom(params: {
         roomName: params.roomName,
         lockedCategory: params.lockedCategory ?? null,
         waitForHostStart: params.waitForHostStart,
+        playerBackup: params.playerBackup,
       }),
     }
   );
@@ -797,10 +800,13 @@ export class ArenaSocketClient {
         headers.Authorization = `Bearer ${this.adminToken}`;
       }
 
-      const playerBackup = includeBackup
-        ? (this.getPlayerBackup?.() ?? undefined)
+      const livePlayer = this.getPlayerBackup?.();
+      const playerBackup = livePlayer
+        ? buildCompactPlayerBackup(livePlayer)
         : undefined;
-      const roomHints = includeBackup ? this.getRoomHints?.() : undefined;
+      const roomHints = includeBackup || livePlayer
+        ? this.getRoomHints?.()
+        : undefined;
 
       const res = await fetch('/api/sync', {
         method: 'POST',

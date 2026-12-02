@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getLevel } from '../src/shared/levels';
+import { mergePlayerRecordsMonotonic } from '../src/shared/playerMerge';
 import {
   ActivityEvent,
   AdminMonitorSnapshot,
@@ -653,8 +654,9 @@ export class RoomStore {
   }
 
   /**
-   * Restores a student's active session & solved levels onto a cold `serverless-tmp`
-   * container if that container had not seen the room/player yet (never overrides resets or releases).
+   * Monotonically merges a student's solved levels & points onto this serverless node
+   * (or rehydrates a missing player on a cold `serverless-tmp` container) so completed
+   * levels and points NEVER regress even across multiple containers!
    */
   rehydratePlayerOnColdNode(
     roomCodeInput: string,
@@ -668,17 +670,42 @@ export class RoomStore {
     if (!backup || typeof backup.id !== 'string' || !backup.id.trim()) {
       return false;
     }
-    if (this.getStorageMode() !== 'serverless-tmp') {
-      return false;
-    }
     const code = normalizeRoomCode(roomCodeInput);
-    const room = this.getOrCreateRoom(code, roomHints);
-    if (room.lastResetAt) {
+    const roomExisted = this.rooms.has(code);
+    if (!roomExisted && this.getStorageMode() !== 'serverless-tmp') {
       return false;
     }
+
+    const room = this.getOrCreateRoom(code, roomHints);
+    if (
+      room.lastResetAt &&
+      (!backup.joinedAt || backup.joinedAt < room.lastResetAt)
+    ) {
+      return false;
+    }
+
     const existing = room.players[backup.id];
     if (existing) {
-      return !existing.releasedByTeacher;
+      if (existing.releasedByTeacher) {
+        return false;
+      }
+      // CRITICAL: Even when the player already exists on this container, monotonically
+      // merge any levels solved on OTHER containers so no stars or points ever vanish!
+      const { player: mergedPlayer, levelsChanged } =
+        mergePlayerRecordsMonotonic(existing, backup, false);
+      if (levelsChanged) {
+        this.rooms.set(room.roomCode, {
+          ...room,
+          players: { ...room.players, [mergedPlayer.id]: mergedPlayer },
+        });
+        this.saveToDisk(room.roomCode);
+      }
+      return true;
+    }
+
+    // Player does not exist on this container yet — only recreate in serverless-tmp mode
+    if (this.getStorageMode() !== 'serverless-tmp' || room.lastResetAt) {
+      return false;
     }
     if (!backup.name || !backup.category || !isValidCategory(backup.category)) {
       return false;
@@ -687,53 +714,13 @@ export class RoomStore {
     if (!cleanName) return false;
 
     const enforcedCategory = room.lockedCategory ?? backup.category;
-    const baseLevels = createInitialLevelsMap(enforcedCategory);
-    if (backup.levels && typeof backup.levels === 'object') {
-      for (let i = 1; i <= 20; i++) {
-        const src = backup.levels[i];
-        if (src && typeof src === 'object') {
-          baseLevels[i] = {
-            ...baseLevels[i],
-            status:
-              src.status === 'optimal' ||
-              src.status === 'passed' ||
-              src.status === 'attempted'
-                ? src.status
-                : 'not_started',
-            bestBlocks:
-              typeof src.bestBlocks === 'number' ? src.bestBlocks : null,
-            attempts:
-              typeof src.attempts === 'number'
-                ? Math.max(0, Math.floor(src.attempts))
-                : 0,
-            hintsUsed:
-              typeof src.hintsUsed === 'number'
-                ? Math.max(0, Math.floor(src.hintsUsed))
-                : 0,
-            bestTimeMs:
-              typeof src.bestTimeMs === 'number' ? src.bestTimeMs : null,
-            pointsEarned:
-              typeof src.pointsEarned === 'number'
-                ? Math.max(0, Math.floor(src.pointsEarned))
-                : 0,
-            lastCode:
-              typeof src.lastCode === 'string'
-                ? src.lastCode.slice(0, 4000)
-                : '',
-            completedAt:
-              typeof src.completedAt === 'string' ? src.completedAt : null,
-          };
-        }
-      }
-    }
-
     const now = new Date().toISOString();
     const clampedLvl =
       typeof backup.currentLevel === 'number'
         ? Math.max(1, Math.min(20, Math.floor(backup.currentLevel)))
         : 1;
 
-    const restored: PlayerRecord = {
+    const seedPlayer: PlayerRecord = {
       id: backup.id,
       name: cleanName,
       avatar: (backup.avatar || '🤖').slice(0, 8),
@@ -745,9 +732,15 @@ export class RoomStore {
       currentLevel: clampedLvl,
       joinedAt: typeof backup.joinedAt === 'string' ? backup.joinedAt : now,
       lastActiveAt: now,
-      levels: baseLevels,
+      levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(clampedLvl),
     };
+
+    const { player: restored } = mergePlayerRecordsMonotonic(
+      seedPlayer,
+      backup,
+      true
+    );
 
     this.rooms.set(room.roomCode, {
       ...room,

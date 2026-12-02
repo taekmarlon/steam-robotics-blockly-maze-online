@@ -375,6 +375,14 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
   const myStanding = snapshot?.leaderboard.find(
     (e) => e.playerId === player.id
   );
+  const localTotalPoints = Object.values(player.levels).reduce(
+    (acc, l) => acc + (l?.pointsEarned ?? 0),
+    0
+  );
+  const displayedTotalPoints = Math.max(
+    localTotalPoints,
+    myStanding?.totalPoints ?? 0
+  );
   const categoryStandings = snapshot?.categoryStandings[player.category] ?? [];
   const overPar = userBlockCount > level.idealUserBlocks;
 
@@ -420,20 +428,20 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
           })}
         </div>
 
-        {myStanding && (
-          <button
-            type="button"
-            className="live-rank-pill"
-            onClick={onOpenLeaderboard}
-            title="View live multiplayer leaderboard"
-          >
-            <Trophy size={14} />
-            <span>
-              Rank #{myStanding.categoryRank}/{categoryStandings.length || 1}
-            </span>
-            <span className="rank-pts">{myStanding.totalPoints} pts</span>
-          </button>
-        )}
+        <button
+          type="button"
+          className="live-rank-pill"
+          onClick={onOpenLeaderboard}
+          title="View live multiplayer leaderboard"
+        >
+          <Trophy size={14} />
+          <span>
+            {myStanding
+              ? `Rank #${myStanding.categoryRank}/${categoryStandings.length || 1}`
+              : 'Live Score'}
+          </span>
+          <span className="rank-pts">{displayedTotalPoints} pts</span>
+        </button>
       </div>
 
       {/* Main Split Workspace */}

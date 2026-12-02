@@ -27,6 +27,11 @@ import {
 } from './network/multiplayerClient';
 import { CATEGORY_MAP, CONCEPT_LABELS, getLevel } from './shared/levels';
 import {
+  applyLocalAttemptToPlayer,
+  buildCompactPlayerBackup,
+  mergePlayerRecordsMonotonic,
+} from './shared/playerMerge';
+import {
   isVercelProtectedPreviewHost,
   stripVercelProtectedSuffix,
 } from './shared/publicUrl';
@@ -73,6 +78,7 @@ interface SavedSession {
   avatar: string;
   category: GradeCategory;
   roomCode: string;
+  playerBackup?: Partial<PlayerRecord>;
 }
 
 function parseUrlEntryParams(): {
@@ -257,13 +263,21 @@ export const App: React.FC = () => {
             category: saved.category,
             playerId: saved.playerId,
             isSessionResume: true,
+            playerBackup: saved.playerBackup,
           })
             .then((res) => {
-              setPlayer(res.player);
-              setRoomCode(res.player.roomCode);
-              setCurrentLevelNumber(res.player.currentLevel);
+              const merged = saved.playerBackup
+                ? mergePlayerRecordsMonotonic(
+                    res.player,
+                    saved.playerBackup,
+                    false
+                  ).player
+                : res.player;
+              setPlayer(merged);
+              setRoomCode(merged.roomCode);
+              setCurrentLevelNumber(merged.currentLevel);
               setSnapshot(res.snapshot);
-              setReportPlayerId(res.player.id);
+              setReportPlayerId(merged.id);
             })
             .catch(() => {
               localStorage.removeItem(STORAGE_KEY);
@@ -432,8 +446,19 @@ export const App: React.FC = () => {
         avatar: res.player.avatar,
         category: res.player.category,
         roomCode: res.player.roomCode,
+        playerBackup: buildCompactPlayerBackup(res.player),
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+
+      // If student previously opened a ?spectate= link and then joined as a player,
+      // normalize URL to ?join= so page refresh restores their player session cleanly!
+      if (typeof window !== 'undefined' && window.location.search.includes('spectate=')) {
+        window.history.replaceState(
+          null,
+          '',
+          `/?join=${encodeURIComponent(res.player.roomCode)}`
+        );
+      }
       soundEngine.playWin(false);
       triggerLessonLogoPop(
         res.player.category,
@@ -478,35 +503,79 @@ export const App: React.FC = () => {
       failureStatus?: LivePlayerStatus;
       errorMessage?: string | null;
     }) => {
-      if (!player) return { pointsDelta: 0, levelPoints: 0 };
-      const res = await submitLevelAttempt({
-        roomCode,
-        playerId: player.id,
-        ...params,
-        playerBackup: player,
-      });
-      setPlayer(res.player);
-      setSnapshot(res.snapshot);
+      const basePlayer = playerRef.current;
+      if (!basePlayer) return { pointsDelta: 0, levelPoints: 0 };
+
+      // 1. Apply deterministic progress & points locally right away so solved stars
+      //    and points NEVER vanish even if mobile Wi-Fi blips or containers switch!
+      const localApplied = applyLocalAttemptToPlayer(basePlayer, params);
+      playerRef.current = localApplied.player;
+      setPlayer(localApplied.player);
+
+      const persistLocal = (p: PlayerRecord) => {
+        try {
+          const toSave: SavedSession = {
+            playerId: p.id,
+            name: p.name,
+            avatar: p.avatar,
+            category: p.category,
+            roomCode: p.roomCode,
+            playerBackup: buildCompactPlayerBackup(p),
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+        } catch {
+          // Ignore storage quota errors
+        }
+      };
+      persistLocal(localApplied.player);
+
+      let finalPointsDelta = localApplied.pointsDelta;
+      let finalLevelPoints = localApplied.levelPoints;
+
+      try {
+        const res = await submitLevelAttempt({
+          roomCode,
+          playerId: basePlayer.id,
+          ...params,
+          // Send pre-attempt playerBackup so server computes exact pointsDelta
+          // while merging all previously solved levels!
+          playerBackup: basePlayer,
+        });
+        const mergedPlayer = mergePlayerRecordsMonotonic(
+          localApplied.player,
+          res.player,
+          true
+        ).player;
+        playerRef.current = mergedPlayer;
+        setPlayer(mergedPlayer);
+        setSnapshot(res.snapshot);
+        persistLocal(mergedPlayer);
+        finalPointsDelta = Math.max(localApplied.pointsDelta, res.pointsDelta);
+        finalLevelPoints = Math.max(localApplied.levelPoints, res.levelPoints);
+      } catch {
+        // Network blip: keep localApplied.player; background /api/sync will push compactBackup automatically!
+        socketRef.current?.forceSyncNow();
+      }
 
       // Celebrate 20/20 Division Completion with the Golden Finale Logo Crest!
       if (params.passed && params.levelNumber === 20) {
-        const catMeta = CATEGORY_MAP[player.category];
+        const catMeta = CATEGORY_MAP[basePlayer.category];
         setLogoMotion({
           id: Date.now(),
           variant: 'finale',
           eyebrow: `${catMeta.gradeLabel} · ALL 20 MISSIONS COMPLETED`,
-          title: `Championship Mastered, ${player.name}!`,
+          title: `Championship Mastered, ${basePlayer.name}!`,
           subtitle: `${catMeta.name} Division Cleared!`,
           accentColor: '#F7B928',
         });
       }
 
       return {
-        pointsDelta: res.pointsDelta,
-        levelPoints: res.levelPoints,
+        pointsDelta: finalPointsDelta,
+        levelPoints: finalLevelPoints,
       };
     },
-    [player, roomCode]
+    [roomCode]
   );
 
   const stationLockEnabled = snapshot?.stationLockEnabled ?? true;
