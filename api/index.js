@@ -3108,18 +3108,88 @@ function mergePlayerRecordsMonotonic(base, incoming, preferIncomingCurrentLevel 
     nextLevels[lvl] = merged;
     if (changed) levelsChanged = true;
   }
+  let highestSolved = 0;
+  for (let i = 1; i <= 20; i++) {
+    const st = nextLevels[i]?.status;
+    if (st === "passed" || st === "optimal") {
+      highestSolved = i;
+    }
+  }
+  const frontierLevel = highestSolved >= 20 ? 20 : highestSolved > 0 ? highestSolved + 1 : 1;
   const incCurrentLvl = typeof incoming.currentLevel === "number" && Number.isFinite(incoming.currentLevel) ? Math.max(1, Math.min(20, Math.floor(incoming.currentLevel))) : base.currentLevel;
-  const nextCurrentLevel = preferIncomingCurrentLevel ? incCurrentLvl : base.currentLevel;
-  if (!levelsChanged && nextCurrentLevel === base.currentLevel) {
+  const nextCurrentLevel = preferIncomingCurrentLevel ? incCurrentLvl : Math.min(20, Math.max(base.currentLevel, incCurrentLvl, frontierLevel));
+  const baseTel = base.telemetry;
+  const incTel = incoming.telemetry;
+  let nextTelemetry = baseTel;
+  let telemetryChanged = false;
+  const lvl20Rec = nextLevels[20];
+  const isLvl20Solved = lvl20Rec?.status === "optimal" || lvl20Rec?.status === "passed";
+  if (isLvl20Solved && (baseTel.currentLevel < 20 || baseTel.liveStatus !== "optimal" && baseTel.liveStatus !== "passed")) {
+    nextTelemetry = {
+      ...baseTel,
+      currentLevel: 20,
+      liveStatus: lvl20Rec.status === "optimal" ? "optimal" : "passed",
+      liveBlockCount: lvl20Rec.bestBlocks ?? baseTel.liveBlockCount,
+      liveCode: lvl20Rec.lastCode || baseTel.liveCode,
+      currentLevelAttempts: lvl20Rec.attempts,
+      currentLevelHints: lvl20Rec.hintsUsed,
+      lastErrorMessage: null,
+      updatedAt: incTel?.updatedAt && incTel.updatedAt > baseTel.updatedAt ? incTel.updatedAt : baseTel.updatedAt
+    };
+    telemetryChanged = true;
+  } else if (levelsChanged && baseTel.currentLevel < frontierLevel) {
+    const focusRec = nextLevels[frontierLevel];
+    const focusStatus = focusRec?.status === "optimal" ? "optimal" : focusRec?.status === "passed" ? "passed" : "idle";
+    nextTelemetry = {
+      ...baseTel,
+      currentLevel: frontierLevel,
+      liveStatus: focusStatus,
+      liveBlockCount: focusRec?.bestBlocks ?? 0,
+      liveCode: focusRec?.lastCode || "",
+      currentLevelAttempts: focusRec?.attempts ?? 0,
+      currentLevelHints: focusRec?.hintsUsed ?? 0,
+      lastErrorMessage: null
+    };
+    telemetryChanged = true;
+  } else if (incTel && typeof incTel === "object" && incTel.updatedAt && (!baseTel.updatedAt || incTel.updatedAt > baseTel.updatedAt) && typeof incTel.currentLevel === "number" && incTel.currentLevel >= baseTel.currentLevel) {
+    nextTelemetry = {
+      ...baseTel,
+      ...incTel,
+      currentLevel: Math.max(1, Math.min(20, Math.floor(incTel.currentLevel)))
+    };
+    telemetryChanged = true;
+  }
+  if (!levelsChanged && !telemetryChanged && nextCurrentLevel === base.currentLevel) {
     return { player: base, levelsChanged: false };
   }
   return {
-    levelsChanged,
+    levelsChanged: levelsChanged || telemetryChanged,
     player: {
       ...base,
       currentLevel: nextCurrentLevel,
-      levels: nextLevels
+      levels: nextLevels,
+      telemetry: nextTelemetry
     }
+  };
+}
+function buildCompactPlayerBackup(player) {
+  const activeLevels = {};
+  for (const [k, rec] of Object.entries(player.levels)) {
+    if (rec && (rec.status !== "not_started" || rec.attempts > 0)) {
+      activeLevels[Number(k)] = rec;
+    }
+  }
+  return {
+    id: player.id,
+    name: player.name,
+    avatar: player.avatar,
+    category: player.category,
+    roomCode: player.roomCode,
+    releasedByTeacher: Boolean(player.releasedByTeacher),
+    currentLevel: player.currentLevel,
+    joinedAt: player.joinedAt,
+    levels: activeLevels,
+    telemetry: player.telemetry
   };
 }
 
@@ -3628,6 +3698,58 @@ function isLivePlayerOnline(player, heartbeatMs) {
   }
   return Date.now() - effectiveMs < ONLINE_HEARTBEAT_TTL_MS;
 }
+function finalizeReleasedPlayerState(player, nowIso) {
+  let highestSolved = 0;
+  for (let i = 1; i <= 20; i++) {
+    const st = player.levels[i]?.status;
+    if (st === "optimal" || st === "passed") {
+      highestSolved = i;
+    }
+  }
+  const lvl20 = player.levels[20];
+  const isLvl20Solved = lvl20?.status === "optimal" || lvl20?.status === "passed";
+  if (isLvl20Solved) {
+    return {
+      ...player,
+      releasedByTeacher: true,
+      connected: false,
+      currentLevel: 20,
+      lastActiveAt: nowIso,
+      telemetry: {
+        ...player.telemetry,
+        currentLevel: 20,
+        liveStatus: lvl20.status === "optimal" ? "optimal" : "passed",
+        liveBlockCount: lvl20.bestBlocks ?? player.telemetry.liveBlockCount,
+        liveCode: lvl20.lastCode || player.telemetry.liveCode,
+        currentLevelAttempts: lvl20.attempts,
+        currentLevelHints: lvl20.hintsUsed,
+        lastErrorMessage: null
+      }
+    };
+  }
+  const focusLvl = Math.min(
+    20,
+    Math.max(
+      player.currentLevel,
+      player.telemetry?.currentLevel || 1,
+      highestSolved > 0 ? highestSolved + 1 : 1
+    )
+  );
+  const focusRec = player.levels[focusLvl];
+  const settledStatus = focusRec?.status === "optimal" ? "optimal" : focusRec?.status === "passed" ? "passed" : player.telemetry.liveStatus === "building" || player.telemetry.liveStatus === "running" ? "idle" : player.telemetry.liveStatus;
+  return {
+    ...player,
+    releasedByTeacher: true,
+    connected: false,
+    currentLevel: focusLvl,
+    lastActiveAt: nowIso,
+    telemetry: {
+      ...player.telemetry,
+      currentLevel: focusLvl,
+      liveStatus: settledStatus
+    }
+  };
+}
 var RoomStore = class {
   rooms = /* @__PURE__ */ new Map();
   persistPath;
@@ -4028,18 +4150,31 @@ var RoomStore = class {
     }
     const existing = room.players[backup.id];
     if (existing) {
+      const { player: mergedPlayer, levelsChanged } = mergePlayerRecordsMonotonic(existing, backup, false);
       if (existing.releasedByTeacher) {
+        if (levelsChanged) {
+          const settled = finalizeReleasedPlayerState(
+            mergedPlayer,
+            existing.lastActiveAt
+          );
+          this.rooms.set(room.roomCode, {
+            ...room,
+            players: { ...room.players, [settled.id]: settled }
+          });
+          this.saveToDisk(room.roomCode);
+        }
         return false;
       }
-      const { player: mergedPlayer, levelsChanged } = mergePlayerRecordsMonotonic(existing, backup, false);
-      if (levelsChanged) {
+      const incomingReleased = Boolean(backup.releasedByTeacher);
+      if (levelsChanged || incomingReleased) {
+        const nextPlayer = incomingReleased ? finalizeReleasedPlayerState(mergedPlayer, (/* @__PURE__ */ new Date()).toISOString()) : mergedPlayer;
         this.rooms.set(room.roomCode, {
           ...room,
-          players: { ...room.players, [mergedPlayer.id]: mergedPlayer }
+          players: { ...room.players, [nextPlayer.id]: nextPlayer }
         });
         this.saveToDisk(room.roomCode);
       }
-      return true;
+      return !incomingReleased;
     }
     if (this.getStorageMode() !== "serverless-tmp" || room.lastResetAt) {
       return false;
@@ -4059,26 +4194,44 @@ var RoomStore = class {
       category: enforcedCategory,
       roomCode: room.roomCode,
       isBot: false,
-      releasedByTeacher: false,
-      connected: true,
+      releasedByTeacher: Boolean(backup.releasedByTeacher),
+      connected: !backup.releasedByTeacher,
       currentLevel: clampedLvl,
       joinedAt: typeof backup.joinedAt === "string" ? backup.joinedAt : now,
       lastActiveAt: now,
       levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(clampedLvl)
     };
-    const { player: restored } = mergePlayerRecordsMonotonic(
+    const { player: mergedSeed } = mergePlayerRecordsMonotonic(
       seedPlayer,
       backup,
-      true
+      false
     );
+    const restored = backup.releasedByTeacher ? finalizeReleasedPlayerState(mergedSeed, now) : mergedSeed;
     this.rooms.set(room.roomCode, {
       ...room,
       players: { ...room.players, [restored.id]: restored }
     });
-    this.heartbeats.set(`${room.roomCode}:${restored.id}`, Date.now());
+    if (!restored.releasedByTeacher) {
+      this.heartbeats.set(`${room.roomCode}:${restored.id}`, Date.now());
+    }
     this.saveToDisk(room.roomCode);
-    return true;
+    return !restored.releasedByTeacher;
+  }
+  /**
+   * Merges an array of best-known player backups relayed by the authenticated
+   * Admin / Host browser across all rooms & all 3 grade divisions (`grade12`, `grade34`, `grade56`).
+   */
+  mergeAdminKnownPlayers(backupsInput, fallbackRoomCode) {
+    if (!Array.isArray(backupsInput)) return;
+    for (const raw of backupsInput) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw;
+      const targetCode = typeof item.roomCode === "string" && item.roomCode.trim() ? item.roomCode : fallbackRoomCode;
+      if (targetCode && targetCode !== ALL_ROOMS_CODE) {
+        this.rehydratePlayerOnColdNode(targetCode, item);
+      }
+    }
   }
   joinPlayer(params) {
     const normalizedCode = normalizeRoomCode(params.roomCode);
@@ -4464,6 +4617,7 @@ var RoomStore = class {
       hostMatchStarted: room.hostMatchStarted,
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
+      lastResetAt: room.lastResetAt ?? null,
       leaderboard,
       categoryStandings: {
         grade12: leaderboard.filter((e) => e.category === "grade12"),
@@ -4486,9 +4640,21 @@ var RoomStore = class {
     );
     const monitorPlayers = leaderboard.map((entry) => {
       const player = playerByKey.get(`${entry.roomCode}:${entry.playerId}`);
-      const activeLvlNum = player.telemetry?.currentLevel || player.currentLevel;
+      const lvl20Status = player.levels[20]?.status;
+      const isLvl20Done = lvl20Status === "optimal" || lvl20Status === "passed";
+      const activeLvlNum = isLvl20Done ? 20 : player.telemetry?.currentLevel || player.currentLevel;
       const lvlDef = getLevel(player.category, activeLvlNum);
-      const telemetry = player.telemetry ?? createInitialTelemetry(activeLvlNum);
+      const baseTel = player.telemetry ?? createInitialTelemetry(activeLvlNum);
+      const telemetry = isLvl20Done ? {
+        ...baseTel,
+        currentLevel: 20,
+        liveStatus: lvl20Status === "optimal" ? "optimal" : "passed",
+        liveBlockCount: player.levels[20].bestBlocks ?? baseTel.liveBlockCount,
+        liveCode: player.levels[20].lastCode || baseTel.liveCode,
+        currentLevelAttempts: player.levels[20].attempts,
+        currentLevelHints: player.levels[20].hintsUsed,
+        lastErrorMessage: null
+      } : baseTel;
       const { needsHelp, helpReason } = evaluatePlayerHelp(player);
       const levelStatuses = [];
       for (let i = 1; i <= 20; i++) {
@@ -4503,7 +4669,8 @@ var RoomStore = class {
         needsHelp,
         helpReason,
         levelStatuses,
-        currentLevelGuide: getAdminLevelGuide(player.category, activeLvlNum)
+        currentLevelGuide: getAdminLevelGuide(player.category, activeLvlNum),
+        compactBackup: player.isBot ? void 0 : buildCompactPlayerBackup(player)
       };
     });
     const totalPlayers = monitorPlayers.length;
@@ -4542,6 +4709,7 @@ var RoomStore = class {
       hostMatchStarted: params.hostMatchStarted,
       stationLockEnabled: params.stationLockEnabled,
       heatNumber: params.heatNumber,
+      lastResetAt: params.lastResetAt ?? null,
       lanUrls: params.lanUrls,
       summary: {
         totalPlayers,
@@ -4606,6 +4774,7 @@ var RoomStore = class {
       hostMatchStarted: room.hostMatchStarted,
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
+      lastResetAt: room.lastResetAt ?? null,
       playerList: Object.values(room.players),
       liveEvents: room.recentActivity.map((ev) => ({
         ...ev,
@@ -4696,11 +4865,7 @@ var RoomStore = class {
     const nextHeat = (room.heatNumber || 1) + 1;
     const updatedPlayers = {};
     for (const [pid, player] of Object.entries(room.players)) {
-      updatedPlayers[pid] = {
-        ...player,
-        releasedByTeacher: !player.isBot,
-        connected: Boolean(player.isBot)
-      };
+      updatedPlayers[pid] = player.isBot ? { ...player, connected: true } : finalizeReleasedPlayerState(player, now);
     }
     const event = {
       id: `ev_${crypto2.randomBytes(5).toString("hex")}`,
@@ -4739,12 +4904,10 @@ var RoomStore = class {
     if (removeRecord) {
       delete nextPlayers[playerId];
     } else {
-      nextPlayers[playerId] = {
-        ...nextPlayers[playerId],
-        releasedByTeacher: true,
-        connected: false,
-        lastActiveAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
+      nextPlayers[playerId] = finalizeReleasedPlayerState(
+        nextPlayers[playerId],
+        (/* @__PURE__ */ new Date()).toISOString()
+      );
     }
     const nextRoom = {
       ...room,
@@ -5201,6 +5364,12 @@ function createArenaApp(options) {
         waitForHostStart: Boolean(hints?.waitForHostStart)
       });
     }
+    if (isAdmin && Array.isArray(req.body?.knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(
+        req.body.knownPlayersBackup,
+        requestedCode !== ALL_ROOMS_CODE ? requestedCode : void 0
+      );
+    }
     if (explicitRawRoom && requestedCode !== ALL_ROOMS_CODE && !store.hasRoom(requestedCode)) {
       res.json({
         ok: true,
@@ -5458,12 +5627,18 @@ function createArenaApp(options) {
       });
     }
   });
-  app.get("/api/rooms/:code/players/:playerId/report", (req, res) => {
+  const handlePlayerReport = (req, res) => {
     try {
       const isAdmin = isAdminAuthenticated(req);
+      const code = normalizeRoomCode(String(req.params.code));
+      if (isAdmin && Array.isArray(req.body?.knownPlayersBackup)) {
+        store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+      } else if (req.body?.playerBackup && typeof req.body.playerBackup === "object") {
+        store.rehydratePlayerOnColdNode(code, req.body.playerBackup);
+      }
       const report = store.getPlayerReport(
-        req.params.code,
-        req.params.playerId,
+        code,
+        String(req.params.playerId),
         { includeCode: isAdmin }
       );
       res.json(report);
@@ -5472,7 +5647,9 @@ function createArenaApp(options) {
         error: err instanceof Error ? err.message : "Report not found"
       });
     }
-  });
+  };
+  app.get("/api/rooms/:code/players/:playerId/report", handlePlayerReport);
+  app.post("/api/rooms/:code/players/:playerId/report", handlePlayerReport);
   app.get("/api/rooms/:code/export.csv", requireAdmin, (req, res) => {
     const code = normalizeRoomCode(String(req.params.code));
     const csv = store.exportRoomCsv(code);
@@ -5566,6 +5743,9 @@ function createArenaApp(options) {
         return;
       }
       const code = normalizeRoomCode(String(req.params.code));
+      if (Array.isArray(req.body?.knownPlayersBackup)) {
+        store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+      }
       const room = store.advanceHeat(code);
       hooks.onBroadcastStationRelease?.(code, { heatNumber: room.heatNumber });
       hooks.onBroadcastRoom?.(code);
@@ -5585,6 +5765,9 @@ function createArenaApp(options) {
       const code = normalizeRoomCode(String(req.params.code));
       const playerId = String(req.params.playerId);
       const removeRecord = Boolean(req.body?.removeRecord);
+      if (!removeRecord && Array.isArray(req.body?.knownPlayersBackup)) {
+        store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+      }
       store.releaseSinglePlayer(code, playerId, removeRecord);
       hooks.onBroadcastStationRelease?.(code, { targetPlayerId: playerId });
       hooks.onBroadcastRoom?.(code);

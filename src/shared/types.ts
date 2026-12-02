@@ -320,6 +320,7 @@ export interface RoomSnapshot {
   stationLockEnabled: boolean;
   /** Incremented whenever the teacher triggers a Next-Heat release */
   heatNumber: number;
+  lastResetAt?: string | null;
   leaderboard: LeaderboardEntry[];
   categoryStandings: Record<GradeCategory, LeaderboardEntry[]>;
   recentActivity: ActivityEvent[];
@@ -337,6 +338,7 @@ export interface AdminPlayerMonitorItem {
   helpReason: string | null;
   levelStatuses: Array<'not_started' | 'attempted' | 'passed' | 'optimal'>;
   currentLevelGuide: AdminLevelGuide;
+  compactBackup?: Partial<PlayerRecord>;
 }
 
 export interface AdminMonitorSnapshot {
@@ -352,6 +354,7 @@ export interface AdminMonitorSnapshot {
   hostMatchStarted: boolean;
   stationLockEnabled: boolean;
   heatNumber: number;
+  lastResetAt?: string | null;
   lanUrls: string[];
   summary: {
     totalPlayers: number;

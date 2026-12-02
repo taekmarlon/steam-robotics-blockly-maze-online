@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getLevel } from '../src/shared/levels';
-import { mergePlayerRecordsMonotonic } from '../src/shared/playerMerge';
+import {
+  buildCompactPlayerBackup,
+  mergePlayerRecordsMonotonic,
+} from '../src/shared/playerMerge';
 import {
   ActivityEvent,
   AdminMonitorSnapshot,
@@ -154,6 +157,75 @@ function isLivePlayerOnline(
     return false;
   }
   return Date.now() - effectiveMs < ONLINE_HEARTBEAT_TTL_MS;
+}
+
+function finalizeReleasedPlayerState(
+  player: PlayerRecord,
+  nowIso: string
+): PlayerRecord {
+  let highestSolved = 0;
+  for (let i = 1; i <= 20; i++) {
+    const st = player.levels[i]?.status;
+    if (st === 'optimal' || st === 'passed') {
+      highestSolved = i;
+    }
+  }
+
+  const lvl20 = player.levels[20];
+  const isLvl20Solved =
+    lvl20?.status === 'optimal' || lvl20?.status === 'passed';
+
+  if (isLvl20Solved) {
+    return {
+      ...player,
+      releasedByTeacher: true,
+      connected: false,
+      currentLevel: 20,
+      lastActiveAt: nowIso,
+      telemetry: {
+        ...player.telemetry,
+        currentLevel: 20,
+        liveStatus: lvl20.status === 'optimal' ? 'optimal' : 'passed',
+        liveBlockCount: lvl20.bestBlocks ?? player.telemetry.liveBlockCount,
+        liveCode: lvl20.lastCode || player.telemetry.liveCode,
+        currentLevelAttempts: lvl20.attempts,
+        currentLevelHints: lvl20.hintsUsed,
+        lastErrorMessage: null,
+      },
+    };
+  }
+
+  const focusLvl = Math.min(
+    20,
+    Math.max(
+      player.currentLevel,
+      player.telemetry?.currentLevel || 1,
+      highestSolved > 0 ? highestSolved + 1 : 1
+    )
+  );
+  const focusRec = player.levels[focusLvl];
+  const settledStatus: LivePlayerStatus =
+    focusRec?.status === 'optimal'
+      ? 'optimal'
+      : focusRec?.status === 'passed'
+        ? 'passed'
+        : player.telemetry.liveStatus === 'building' ||
+            player.telemetry.liveStatus === 'running'
+          ? 'idle'
+          : player.telemetry.liveStatus;
+
+  return {
+    ...player,
+    releasedByTeacher: true,
+    connected: false,
+    currentLevel: focusLvl,
+    lastActiveAt: nowIso,
+    telemetry: {
+      ...player.telemetry,
+      currentLevel: focusLvl,
+      liveStatus: settledStatus,
+    },
+  };
 }
 
 export class RoomStore {
@@ -686,21 +758,39 @@ export class RoomStore {
 
     const existing = room.players[backup.id];
     if (existing) {
-      if (existing.releasedByTeacher) {
-        return false;
-      }
-      // CRITICAL: Even when the player already exists on this container, monotonically
-      // merge any levels solved on OTHER containers so no stars or points ever vanish!
+      // CRITICAL: Even if `releasedByTeacher` is ALREADY true on this container,
+      // STILL monotonically merge any solved levels (e.g. L17..L20) and points so
+      // releasing a station NEVER drops a student's completed levels back to L17!
       const { player: mergedPlayer, levelsChanged } =
         mergePlayerRecordsMonotonic(existing, backup, false);
-      if (levelsChanged) {
+
+      if (existing.releasedByTeacher) {
+        if (levelsChanged) {
+          const settled = finalizeReleasedPlayerState(
+            mergedPlayer,
+            existing.lastActiveAt
+          );
+          this.rooms.set(room.roomCode, {
+            ...room,
+            players: { ...room.players, [settled.id]: settled },
+          });
+          this.saveToDisk(room.roomCode);
+        }
+        return false;
+      }
+
+      const incomingReleased = Boolean(backup.releasedByTeacher);
+      if (levelsChanged || incomingReleased) {
+        const nextPlayer = incomingReleased
+          ? finalizeReleasedPlayerState(mergedPlayer, new Date().toISOString())
+          : mergedPlayer;
         this.rooms.set(room.roomCode, {
           ...room,
-          players: { ...room.players, [mergedPlayer.id]: mergedPlayer },
+          players: { ...room.players, [nextPlayer.id]: nextPlayer },
         });
         this.saveToDisk(room.roomCode);
       }
-      return true;
+      return !incomingReleased;
     }
 
     // Player does not exist on this container yet — only recreate in serverless-tmp mode
@@ -727,8 +817,8 @@ export class RoomStore {
       category: enforcedCategory,
       roomCode: room.roomCode,
       isBot: false,
-      releasedByTeacher: false,
-      connected: true,
+      releasedByTeacher: Boolean(backup.releasedByTeacher),
+      connected: !backup.releasedByTeacher,
       currentLevel: clampedLvl,
       joinedAt: typeof backup.joinedAt === 'string' ? backup.joinedAt : now,
       lastActiveAt: now,
@@ -736,19 +826,46 @@ export class RoomStore {
       telemetry: createInitialTelemetry(clampedLvl),
     };
 
-    const { player: restored } = mergePlayerRecordsMonotonic(
+    const { player: mergedSeed } = mergePlayerRecordsMonotonic(
       seedPlayer,
       backup,
-      true
+      false
     );
+    const restored = backup.releasedByTeacher
+      ? finalizeReleasedPlayerState(mergedSeed, now)
+      : mergedSeed;
 
     this.rooms.set(room.roomCode, {
       ...room,
       players: { ...room.players, [restored.id]: restored },
     });
-    this.heartbeats.set(`${room.roomCode}:${restored.id}`, Date.now());
+    if (!restored.releasedByTeacher) {
+      this.heartbeats.set(`${room.roomCode}:${restored.id}`, Date.now());
+    }
     this.saveToDisk(room.roomCode);
-    return true;
+    return !restored.releasedByTeacher;
+  }
+
+  /**
+   * Merges an array of best-known player backups relayed by the authenticated
+   * Admin / Host browser across all rooms & all 3 grade divisions (`grade12`, `grade34`, `grade56`).
+   */
+  mergeAdminKnownPlayers(
+    backupsInput: unknown,
+    fallbackRoomCode?: string
+  ): void {
+    if (!Array.isArray(backupsInput)) return;
+    for (const raw of backupsInput) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Partial<PlayerRecord>;
+      const targetCode =
+        typeof item.roomCode === 'string' && item.roomCode.trim()
+          ? item.roomCode
+          : fallbackRoomCode;
+      if (targetCode && targetCode !== ALL_ROOMS_CODE) {
+        this.rehydratePlayerOnColdNode(targetCode, item);
+      }
+    }
   }
 
   joinPlayer(params: {
@@ -1272,6 +1389,7 @@ export class RoomStore {
       hostMatchStarted: room.hostMatchStarted,
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
+      lastResetAt: room.lastResetAt ?? null,
       leaderboard,
       categoryStandings: {
         grade12: leaderboard.filter((e) => e.category === 'grade12'),
@@ -1299,6 +1417,7 @@ export class RoomStore {
     hostMatchStarted: boolean;
     stationLockEnabled: boolean;
     heatNumber: number;
+    lastResetAt?: string | null;
     playerList: PlayerRecord[];
     liveEvents: ActivityEvent[];
     lanUrls: string[];
@@ -1314,10 +1433,28 @@ export class RoomStore {
 
     const monitorPlayers: AdminPlayerMonitorItem[] = leaderboard.map((entry) => {
       const player = playerByKey.get(`${entry.roomCode}:${entry.playerId}`)!;
-      const activeLvlNum = player.telemetry?.currentLevel || player.currentLevel;
+      const lvl20Status = player.levels[20]?.status;
+      const isLvl20Done =
+        lvl20Status === 'optimal' || lvl20Status === 'passed';
+      const activeLvlNum = isLvl20Done
+        ? 20
+        : player.telemetry?.currentLevel || player.currentLevel;
       const lvlDef = getLevel(player.category, activeLvlNum);
-      const telemetry =
+      const baseTel =
         player.telemetry ?? createInitialTelemetry(activeLvlNum);
+      const telemetry: LiveTelemetry = isLvl20Done
+        ? {
+            ...baseTel,
+            currentLevel: 20,
+            liveStatus: lvl20Status === 'optimal' ? 'optimal' : 'passed',
+            liveBlockCount:
+              player.levels[20].bestBlocks ?? baseTel.liveBlockCount,
+            liveCode: player.levels[20].lastCode || baseTel.liveCode,
+            currentLevelAttempts: player.levels[20].attempts,
+            currentLevelHints: player.levels[20].hintsUsed,
+            lastErrorMessage: null,
+          }
+        : baseTel;
       const { needsHelp, helpReason } = evaluatePlayerHelp(player);
 
       const levelStatuses: Array<
@@ -1337,6 +1474,9 @@ export class RoomStore {
         helpReason,
         levelStatuses,
         currentLevelGuide: getAdminLevelGuide(player.category, activeLvlNum),
+        compactBackup: player.isBot
+          ? undefined
+          : buildCompactPlayerBackup(player),
       };
     });
 
@@ -1388,6 +1528,7 @@ export class RoomStore {
       hostMatchStarted: params.hostMatchStarted,
       stationLockEnabled: params.stationLockEnabled,
       heatNumber: params.heatNumber,
+      lastResetAt: params.lastResetAt ?? null,
       lanUrls: params.lanUrls,
       summary: {
         totalPlayers,
@@ -1459,6 +1600,7 @@ export class RoomStore {
       hostMatchStarted: room.hostMatchStarted,
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
+      lastResetAt: room.lastResetAt ?? null,
       playerList: Object.values(room.players),
       liveEvents: room.recentActivity.map((ev) => ({
         ...ev,
@@ -1573,11 +1715,9 @@ export class RoomStore {
 
     const updatedPlayers: Record<string, PlayerRecord> = {};
     for (const [pid, player] of Object.entries(room.players)) {
-      updatedPlayers[pid] = {
-        ...player,
-        releasedByTeacher: !player.isBot,
-        connected: Boolean(player.isBot),
-      };
+      updatedPlayers[pid] = player.isBot
+        ? { ...player, connected: true }
+        : finalizeReleasedPlayerState(player, now);
     }
 
     const event: ActivityEvent = {
@@ -1624,12 +1764,10 @@ export class RoomStore {
     if (removeRecord) {
       delete nextPlayers[playerId];
     } else {
-      nextPlayers[playerId] = {
-        ...nextPlayers[playerId],
-        releasedByTeacher: true,
-        connected: false,
-        lastActiveAt: new Date().toISOString(),
-      };
+      nextPlayers[playerId] = finalizeReleasedPlayerState(
+        nextPlayers[playerId],
+        new Date().toISOString()
+      );
     }
 
     const nextRoom: RoomData = {

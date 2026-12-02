@@ -357,4 +357,137 @@ describe('Online / Vercel Serverless Compatibility', () => {
       }
     }
   });
+
+  it('preserves Level 20 completion (20/20, L20 Optimal Solve, full points) upon Release across ALL 3 divisions (Grade 1-2, 3-4, 5-6) even when Release hits a lagging container stuck at L17', () => {
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      const divisions: Array<{
+        cat: 'grade12' | 'grade34' | 'grade56';
+        room: string;
+        coder: string;
+      }> = [
+        { cat: 'grade12', room: 'TUES-G12', coder: 'mi5ch' },
+        { cat: 'grade34', room: 'TUES-G34', coder: 'robo34' },
+        { cat: 'grade56', room: 'TUES-G56', coder: 'cyber56' },
+      ];
+
+      for (const div of divisions) {
+        const containerA = new RoomStore(null);
+        const containerB = new RoomStore(null);
+
+        // Player solves L1..L16 on BOTH containers, and starts coding L17 on Container B!
+        const { player: initialPlayer } = containerA.joinPlayer({
+          roomCode: div.room,
+          name: div.coder,
+          avatar: '🤖',
+          category: div.cat,
+          lockedCategory: div.cat,
+          requireExistingRoom: false,
+        });
+        containerB.joinPlayer({
+          roomCode: div.room,
+          name: div.coder,
+          avatar: '🤖',
+          category: div.cat,
+          playerId: initialPlayer.id,
+          lockedCategory: div.cat,
+          requireExistingRoom: false,
+        });
+
+        let expected20Sum = 0;
+        for (let lvl = 1; lvl <= 20; lvl++) {
+          const resA = containerA.recordLevelAttempt({
+            roomCode: div.room,
+            playerId: initialPlayer.id,
+            levelNumber: lvl,
+            passed: true,
+            optimal: true,
+            blocksUsed: 4,
+            durationMs: 12_000,
+            hintsUsed: 0,
+            code: 'moveForward();',
+          });
+          expected20Sum += resA.levelPoints;
+          if (lvl <= 16) {
+            containerB.recordLevelAttempt({
+              roomCode: div.room,
+              playerId: initialPlayer.id,
+              levelNumber: lvl,
+              passed: true,
+              optimal: true,
+              blocksUsed: 4,
+              durationMs: 12_000,
+              hintsUsed: 0,
+              code: 'moveForward();',
+            });
+          }
+        }
+        // Container B is stuck at L17 "Coding Blocks" (16/20), exactly like user screenshot!
+        containerB.updateLiveTelemetry({
+          roomCode: div.room,
+          playerId: initialPlayer.id,
+          currentLevel: 17,
+          liveBlockCount: 2,
+          liveCode: 'moveForward();',
+          liveStatus: 'building',
+        });
+
+        // Host saw 20/20 on Container A:
+        const monBeforeRelease = containerA.getAdminMonitorSnapshot(div.room, []);
+        expect(monBeforeRelease.players[0].entry.levelsCompleted).toBe(20);
+        const knownBackupFromAdmin = [
+          monBeforeRelease.players[0].compactBackup!,
+        ];
+
+        // Case A: Host clicks Release -> request lands on lagging Container B WITH Admin's knownPlayersBackup!
+        containerB.mergeAdminKnownPlayers(knownBackupFromAdmin, div.room);
+        containerB.releaseSinglePlayer(div.room, initialPlayer.id, false);
+
+        const monAfterRelease = containerB.getAdminMonitorSnapshot(div.room, []);
+        const item = monAfterRelease.players[0];
+        expect(item.entry.category).toBe(div.cat);
+        expect(item.entry.releasedByTeacher).toBe(true);
+        expect(item.entry.connected).toBe(false);
+        expect(item.entry.levelsCompleted).toBe(20);
+        expect(item.entry.optimalCount).toBe(20);
+        expect(item.entry.totalPoints).toBe(expected20Sum);
+        expect(item.telemetry.currentLevel).toBe(20);
+        expect(item.telemetry.liveStatus).toBe('optimal');
+        expect(item.levelStatuses).toEqual(Array(20).fill('optimal'));
+        expect(monAfterRelease.summary.avgCompletionPercent).toBe(100);
+
+        // Case B: Even if Release happened BEFORE L17..L20 arrived on a 3rd container C,
+        // the student's final /api/sync STILL merges L17..L20 while keeping releasedByTeacher=true!
+        const containerC = new RoomStore(null);
+        containerC.joinPlayer({
+          roomCode: div.room,
+          name: div.coder,
+          avatar: '🤖',
+          category: div.cat,
+          playerId: initialPlayer.id,
+          lockedCategory: div.cat,
+          requireExistingRoom: false,
+        });
+        containerC.advanceHeat(div.room); // Released at Heat #2 before L1..L20 arrived!
+        const stillActive = containerC.rehydratePlayerOnColdNode(
+          div.room,
+          knownBackupFromAdmin[0]
+        );
+        expect(stillActive).toBe(false); // Remains released!
+        const monC = containerC.getAdminMonitorSnapshot(div.room, []);
+        expect(monC.players[0].entry.releasedByTeacher).toBe(true);
+        expect(monC.players[0].entry.levelsCompleted).toBe(20);
+        expect(monC.players[0].entry.totalPoints).toBe(expected20Sum);
+        expect(monC.players[0].telemetry.currentLevel).toBe(20);
+        expect(monC.players[0].telemetry.liveStatus).toBe('optimal');
+      }
+    } finally {
+      if (prevVercel === undefined) {
+        delete process.env.VERCEL;
+      } else {
+        process.env.VERCEL = prevVercel;
+      }
+    }
+  });
 });

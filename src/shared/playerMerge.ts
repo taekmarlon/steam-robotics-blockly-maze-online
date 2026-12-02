@@ -2,6 +2,7 @@ import { getLevel, getLevelsForCategory } from './levels';
 import {
   GradeCategory,
   LevelProgressRecord,
+  LiveTelemetry,
   PlayerRecord,
 } from './types';
 
@@ -190,6 +191,16 @@ export function mergePlayerRecordsMonotonic(
     if (changed) levelsChanged = true;
   }
 
+  let highestSolved = 0;
+  for (let i = 1; i <= 20; i++) {
+    const st = nextLevels[i]?.status;
+    if (st === 'passed' || st === 'optimal') {
+      highestSolved = i;
+    }
+  }
+  const frontierLevel =
+    highestSolved >= 20 ? 20 : highestSolved > 0 ? highestSolved + 1 : 1;
+
   const incCurrentLvl =
     typeof incoming.currentLevel === 'number' &&
     Number.isFinite(incoming.currentLevel)
@@ -198,25 +209,95 @@ export function mergePlayerRecordsMonotonic(
 
   const nextCurrentLevel = preferIncomingCurrentLevel
     ? incCurrentLvl
-    : base.currentLevel;
+    : Math.min(20, Math.max(base.currentLevel, incCurrentLvl, frontierLevel));
 
-  if (!levelsChanged && nextCurrentLevel === base.currentLevel) {
+  // Monotonically keep telemetry aligned with solved levels across Grade 1-2, 3-4, and 5-6!
+  const baseTel = base.telemetry;
+  const incTel = incoming.telemetry;
+  let nextTelemetry: LiveTelemetry = baseTel;
+  let telemetryChanged = false;
+
+  const lvl20Rec = nextLevels[20];
+  const isLvl20Solved =
+    lvl20Rec?.status === 'optimal' || lvl20Rec?.status === 'passed';
+
+  if (
+    isLvl20Solved &&
+    (baseTel.currentLevel < 20 ||
+      (baseTel.liveStatus !== 'optimal' && baseTel.liveStatus !== 'passed'))
+  ) {
+    nextTelemetry = {
+      ...baseTel,
+      currentLevel: 20,
+      liveStatus: lvl20Rec.status === 'optimal' ? 'optimal' : 'passed',
+      liveBlockCount: lvl20Rec.bestBlocks ?? baseTel.liveBlockCount,
+      liveCode: lvl20Rec.lastCode || baseTel.liveCode,
+      currentLevelAttempts: lvl20Rec.attempts,
+      currentLevelHints: lvl20Rec.hintsUsed,
+      lastErrorMessage: null,
+      updatedAt:
+        incTel?.updatedAt && incTel.updatedAt > baseTel.updatedAt
+          ? incTel.updatedAt
+          : baseTel.updatedAt,
+    };
+    telemetryChanged = true;
+  } else if (levelsChanged && baseTel.currentLevel < frontierLevel) {
+    const focusRec = nextLevels[frontierLevel];
+    const focusStatus =
+      focusRec?.status === 'optimal'
+        ? 'optimal'
+        : focusRec?.status === 'passed'
+          ? 'passed'
+          : 'idle';
+    nextTelemetry = {
+      ...baseTel,
+      currentLevel: frontierLevel,
+      liveStatus: focusStatus,
+      liveBlockCount: focusRec?.bestBlocks ?? 0,
+      liveCode: focusRec?.lastCode || '',
+      currentLevelAttempts: focusRec?.attempts ?? 0,
+      currentLevelHints: focusRec?.hintsUsed ?? 0,
+      lastErrorMessage: null,
+    };
+    telemetryChanged = true;
+  } else if (
+    incTel &&
+    typeof incTel === 'object' &&
+    incTel.updatedAt &&
+    (!baseTel.updatedAt || incTel.updatedAt > baseTel.updatedAt) &&
+    typeof incTel.currentLevel === 'number' &&
+    incTel.currentLevel >= baseTel.currentLevel
+  ) {
+    nextTelemetry = {
+      ...baseTel,
+      ...incTel,
+      currentLevel: Math.max(1, Math.min(20, Math.floor(incTel.currentLevel))),
+    };
+    telemetryChanged = true;
+  }
+
+  if (
+    !levelsChanged &&
+    !telemetryChanged &&
+    nextCurrentLevel === base.currentLevel
+  ) {
     return { player: base, levelsChanged: false };
   }
 
   return {
-    levelsChanged,
+    levelsChanged: levelsChanged || telemetryChanged,
     player: {
       ...base,
       currentLevel: nextCurrentLevel,
       levels: nextLevels,
+      telemetry: nextTelemetry,
     },
   };
 }
 
 /**
- * Produces a compact (~500B) backup payload containing only levels with activity
- * (`status !== 'not_started'`), safe to include on `/attempt`, `/join`, and `/api/sync`.
+ * Produces a compact (~550B) backup payload containing only levels with activity
+ * (`status !== 'not_started'`), safe to include on `/attempt`, `/join`, `/release`, and `/api/sync`.
  */
 export function buildCompactPlayerBackup(
   player: PlayerRecord
@@ -233,10 +314,79 @@ export function buildCompactPlayerBackup(
     avatar: player.avatar,
     category: player.category,
     roomCode: player.roomCode,
+    releasedByTeacher: Boolean(player.releasedByTeacher),
     currentLevel: player.currentLevel,
     joinedAt: player.joinedAt,
     levels: activeLevels,
+    telemetry: player.telemetry,
   };
+}
+
+/**
+ * Merges two compact player backups monotonically so the Admin browser accumulates
+ * the highest-ever solved progress across all 3 grade divisions (`grade12`, `grade34`, `grade56`).
+ */
+export function mergeCompactBackupsMonotonic(
+  prev: Partial<PlayerRecord> | undefined,
+  next: Partial<PlayerRecord> | undefined
+): Partial<PlayerRecord> | undefined {
+  if (!next || !next.id) return prev;
+  if (!prev || !prev.id || prev.category !== next.category) return next;
+
+  const cat = next.category as GradeCategory;
+  const catDefs = getLevelsForCategory(cat);
+  const seedLevels: Record<number, LevelProgressRecord> = {};
+  for (const def of catDefs) {
+    seedLevels[def.levelNumber] = {
+      levelNumber: def.levelNumber,
+      status: 'not_started',
+      bestBlocks: null,
+      idealBlocks: def.idealUserBlocks,
+      attempts: 0,
+      hintsUsed: 0,
+      bestTimeMs: null,
+      pointsEarned: 0,
+      lastCode: '',
+      completedAt: null,
+      concept: def.concept,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const seed: PlayerRecord = {
+    id: next.id,
+    name: next.name || prev.name || 'Coder',
+    avatar: next.avatar || prev.avatar || '🤖',
+    category: cat,
+    roomCode: next.roomCode || prev.roomCode || 'STEAM-101',
+    isBot: false,
+    releasedByTeacher: Boolean(prev.releasedByTeacher || next.releasedByTeacher),
+    connected: false,
+    currentLevel: prev.currentLevel || 1,
+    joinedAt: prev.joinedAt || next.joinedAt || now,
+    lastActiveAt: now,
+    levels: seedLevels,
+    telemetry:
+      prev.telemetry ??
+      next.telemetry ?? {
+        currentLevel: 1,
+        levelStartedAt: now,
+        liveBlockCount: 0,
+        liveCode: '',
+        liveStatus: 'idle',
+        lastErrorMessage: null,
+        currentLevelAttempts: 0,
+        currentLevelHints: 0,
+        updatedAt: now,
+      },
+  };
+
+  const afterPrev = mergePlayerRecordsMonotonic(seed, prev, false).player;
+  const afterNext = mergePlayerRecordsMonotonic(afterPrev, next, false).player;
+  return buildCompactPlayerBackup({
+    ...afterNext,
+    releasedByTeacher: Boolean(prev.releasedByTeacher || next.releasedByTeacher),
+  });
 }
 
 /**

@@ -1,8 +1,15 @@
-import { buildCompactPlayerBackup } from '../shared/playerMerge';
+import { CATEGORY_MAP, getLevel } from '../shared/levels';
+import {
+  buildCompactPlayerBackup,
+  mergeCompactBackupsMonotonic,
+} from '../shared/playerMerge';
 import {
   AdminLevelGuide,
   AdminMonitorSnapshot,
+  AdminPlayerMonitorItem,
+  ALL_ROOMS_CODE,
   GradeCategory,
+  LeaderboardEntry,
   LivePlayerStatus,
   PlayerRecord,
   PlayerStandingReport,
@@ -10,6 +17,293 @@ import {
   RoomSnapshot,
   RoomSummaryItem,
 } from '../shared/types';
+
+// Monotonic Admin & Leaderboard cache across Grade 1-2, Grade 3-4, and Grade 5-6 so completed
+// levels (1..20) & points never drop backward on Release or multi-container polls!
+const adminKnownBackupsCache = new Map<string, Partial<PlayerRecord>>();
+const adminKnownItemCache = new Map<string, AdminPlayerMonitorItem>();
+const knownLeaderboardEntryCache = new Map<string, LeaderboardEntry>();
+const adminKnownResetByRoom = new Map<string, string>();
+
+function clearAdminKnownCacheForRoom(
+  roomCode: string,
+  categoryOnly?: GradeCategory | null
+): void {
+  const prefix = `${roomCode.trim().toUpperCase()}:`;
+  for (const [k, v] of adminKnownBackupsCache.entries()) {
+    if (k.startsWith(prefix) && (!categoryOnly || v.category === categoryOnly)) {
+      adminKnownBackupsCache.delete(k);
+      adminKnownItemCache.delete(k);
+    }
+  }
+  for (const [k, e] of knownLeaderboardEntryCache.entries()) {
+    if (k.startsWith(prefix) && (!categoryOnly || e.category === categoryOnly)) {
+      knownLeaderboardEntryCache.delete(k);
+    }
+  }
+}
+
+function getKnownAdminBackupsPayload(
+  roomCode?: string
+): Array<Partial<PlayerRecord>> {
+  const norm = roomCode?.trim().toUpperCase();
+  const out: Array<Partial<PlayerRecord>> = [];
+  for (const [k, backup] of adminKnownBackupsCache.entries()) {
+    if (!norm || norm === ALL_ROOMS_CODE || k.startsWith(`${norm}:`)) {
+      out.push(backup);
+    }
+  }
+  return out;
+}
+
+function ingestAndStabilizeMonitor(
+  monitor: AdminMonitorSnapshot
+): AdminMonitorSnapshot {
+  if (
+    !monitor.isMultiRoomAggregate &&
+    monitor.lastResetAt &&
+    adminKnownResetByRoom.get(monitor.roomCode) !== monitor.lastResetAt
+  ) {
+    adminKnownResetByRoom.set(monitor.roomCode, monitor.lastResetAt);
+    clearAdminKnownCacheForRoom(monitor.roomCode);
+  }
+
+  let anyUpgraded = false;
+  const seenKeys = new Set<string>();
+  const stabilizedPlayers: AdminPlayerMonitorItem[] = monitor.players.map(
+    (item) => {
+      const key = `${item.entry.roomCode}:${item.entry.playerId}`;
+      seenKeys.add(key);
+      if (item.entry.isBot) return item;
+
+      const prevBackup = adminKnownBackupsCache.get(key);
+      const mergedBackup = mergeCompactBackupsMonotonic(
+        prevBackup,
+        item.compactBackup
+      );
+      if (mergedBackup) {
+        adminKnownBackupsCache.set(key, mergedBackup);
+      }
+
+      const prevItem = adminKnownItemCache.get(key);
+      if (
+        !prevItem ||
+        item.entry.levelsCompleted > prevItem.entry.levelsCompleted ||
+        (item.entry.levelsCompleted === prevItem.entry.levelsCompleted &&
+          item.entry.totalPoints >= prevItem.entry.totalPoints)
+      ) {
+        adminKnownItemCache.set(key, item);
+        return item;
+      }
+
+      // Server node lagged behind what Admin already saw (e.g. L17 vs L20) -> preserve monotonic best!
+      anyUpgraded = true;
+      const mergedStatuses = item.levelStatuses.map((st, idx) => {
+        const pSt = prevItem.levelStatuses[idx] ?? 'not_started';
+        const rank = (s: string) =>
+          s === 'optimal' ? 3 : s === 'passed' ? 2 : s === 'attempted' ? 1 : 0;
+        return rank(pSt) > rank(st) ? pSt : st;
+      });
+      const isReleased = Boolean(
+        item.entry.releasedByTeacher || prevItem.entry.releasedByTeacher
+      );
+      const bestLvlNum = Math.max(
+        item.telemetry.currentLevel,
+        prevItem.telemetry.currentLevel
+      );
+      const bestDef = getLevel(item.entry.category, bestLvlNum);
+
+      const upgraded: AdminPlayerMonitorItem = {
+        ...prevItem,
+        entry: {
+          ...prevItem.entry,
+          connected: isReleased ? false : item.entry.connected,
+          releasedByTeacher: isReleased,
+          totalPoints: Math.max(
+            prevItem.entry.totalPoints,
+            item.entry.totalPoints
+          ),
+          levelsCompleted: Math.max(
+            prevItem.entry.levelsCompleted,
+            item.entry.levelsCompleted
+          ),
+          optimalCount: Math.max(
+            prevItem.entry.optimalCount,
+            item.entry.optimalCount
+          ),
+          totalAttempts: Math.max(
+            prevItem.entry.totalAttempts,
+            item.entry.totalAttempts
+          ),
+        },
+        telemetry:
+          prevItem.telemetry.currentLevel >= item.telemetry.currentLevel
+            ? prevItem.telemetry
+            : item.telemetry,
+        currentLevelTitle: bestDef.title,
+        currentLevelIdealBlocks: bestDef.idealUserBlocks,
+        currentLevelConcept: bestDef.concept,
+        levelStatuses: mergedStatuses,
+        compactBackup: mergedBackup,
+      };
+      adminKnownItemCache.set(key, upgraded);
+      return upgraded;
+    }
+  );
+
+  // Also include cached players for this room if a cold serverless-tmp node missed them momentarily
+  if (!monitor.lastResetAt) {
+    for (const [key, cachedItem] of adminKnownItemCache.entries()) {
+      const matchesRoom =
+        monitor.isMultiRoomAggregate ||
+        key.startsWith(`${monitor.roomCode}:`);
+      if (matchesRoom && !seenKeys.has(key)) {
+        anyUpgraded = true;
+        stabilizedPlayers.push(cachedItem);
+      }
+    }
+  }
+
+  if (!anyUpgraded) return monitor;
+
+  stabilizedPlayers.sort((a, b) => b.entry.totalPoints - a.entry.totalPoints);
+  const totalPlayers = stabilizedPlayers.length;
+  const onlinePlayers = stabilizedPlayers.filter(
+    (p) => p.entry.connected
+  ).length;
+  const needingHelpCount = stabilizedPlayers.filter((p) => p.needsHelp).length;
+  const totalRunsSubmitted = stabilizedPlayers.reduce(
+    (acc, p) => acc + p.entry.totalAttempts,
+    0
+  );
+  const avgCompletionPercent =
+    totalPlayers > 0
+      ? Math.round(
+          (stabilizedPlayers.reduce(
+            (acc, p) => acc + p.entry.levelsCompleted / 20,
+            0
+          ) /
+            totalPlayers) *
+            100
+        )
+      : 0;
+  const calcCat = (cat: GradeCategory) => {
+    const sub = stabilizedPlayers.filter((p) => p.entry.category === cat);
+    return {
+      total: sub.length,
+      online: sub.filter((p) => p.entry.connected).length,
+      avgCompleted:
+        sub.length > 0
+          ? Math.round(
+              (sub.reduce((a, p) => a + p.entry.levelsCompleted, 0) /
+                sub.length) *
+                10
+            ) / 10
+          : 0,
+    };
+  };
+  void CATEGORY_MAP;
+
+  return {
+    ...monitor,
+    summary: {
+      totalPlayers,
+      onlinePlayers,
+      needingHelpCount,
+      totalRunsSubmitted,
+      avgCompletionPercent,
+      byCategory: {
+        grade12: calcCat('grade12'),
+        grade34: calcCat('grade34'),
+        grade56: calcCat('grade56'),
+      },
+    },
+    players: stabilizedPlayers,
+  };
+}
+
+function ingestAndStabilizeSnapshot(snapshot: RoomSnapshot): RoomSnapshot {
+  if (
+    !snapshot.isMultiRoomAggregate &&
+    snapshot.lastResetAt &&
+    adminKnownResetByRoom.get(snapshot.roomCode) !== snapshot.lastResetAt
+  ) {
+    adminKnownResetByRoom.set(snapshot.roomCode, snapshot.lastResetAt);
+    clearAdminKnownCacheForRoom(snapshot.roomCode);
+  }
+
+  let changed = false;
+  const seen = new Set<string>();
+  const mergedBoard: LeaderboardEntry[] = snapshot.leaderboard.map((entry) => {
+    const key = `${entry.roomCode}:${entry.playerId}`;
+    seen.add(key);
+    if (entry.isBot) return entry;
+    const prev = knownLeaderboardEntryCache.get(key);
+    if (
+      !prev ||
+      entry.levelsCompleted > prev.levelsCompleted ||
+      (entry.levelsCompleted === prev.levelsCompleted &&
+        entry.totalPoints >= prev.totalPoints)
+    ) {
+      knownLeaderboardEntryCache.set(key, entry);
+      return entry;
+    }
+    changed = true;
+    const isReleased = Boolean(entry.releasedByTeacher || prev.releasedByTeacher);
+    const upgraded: LeaderboardEntry = {
+      ...prev,
+      connected: isReleased ? false : entry.connected,
+      releasedByTeacher: isReleased,
+      levelsCompleted: Math.max(prev.levelsCompleted, entry.levelsCompleted),
+      optimalCount: Math.max(prev.optimalCount, entry.optimalCount),
+      totalPoints: Math.max(prev.totalPoints, entry.totalPoints),
+      totalAttempts: Math.max(prev.totalAttempts, entry.totalAttempts),
+      currentLevel: Math.max(prev.currentLevel, entry.currentLevel),
+    };
+    knownLeaderboardEntryCache.set(key, upgraded);
+    return upgraded;
+  });
+
+  if (!snapshot.lastResetAt) {
+    for (const [key, cached] of knownLeaderboardEntryCache.entries()) {
+      const matches =
+        snapshot.isMultiRoomAggregate ||
+        key.startsWith(`${snapshot.roomCode}:`);
+      if (matches && !seen.has(key)) {
+        changed = true;
+        mergedBoard.push(cached);
+      }
+    }
+  }
+
+  if (!changed) return snapshot;
+
+  mergedBoard.sort((a, b) => b.totalPoints - a.totalPoints);
+  const catCounts: Record<GradeCategory, number> = {
+    grade12: 0,
+    grade34: 0,
+    grade56: 0,
+  };
+  const ranked = mergedBoard.map((e, i) => {
+    catCounts[e.category] += 1;
+    return {
+      ...e,
+      rank: i + 1,
+      categoryRank: catCounts[e.category],
+    };
+  });
+
+  return {
+    ...snapshot,
+    playerCount: ranked.length,
+    leaderboard: ranked,
+    categoryStandings: {
+      grade12: ranked.filter((e) => e.category === 'grade12'),
+      grade34: ranked.filter((e) => e.category === 'grade34'),
+      grade56: ranked.filter((e) => e.category === 'grade56'),
+    },
+  };
+}
 
 export interface JoinResponse {
   player: PlayerRecord;
@@ -165,7 +459,8 @@ export async function fetchRoomSnapshot(
     { cache: 'no-store' }
   );
   if (!res.ok) throw new Error('Failed to load room snapshot');
-  return res.json();
+  const snap = (await res.json()) as RoomSnapshot;
+  return ingestAndStabilizeSnapshot(snap);
 }
 
 export async function submitLevelAttempt(params: {
@@ -214,13 +509,46 @@ export async function fetchPlayerReport(
   playerId: string,
   adminToken?: string | null
 ): Promise<PlayerStandingReport> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
   if (adminToken) {
     headers.Authorization = `Bearer ${adminToken}`;
   }
+  const knownPlayersBackup = adminToken
+    ? getKnownAdminBackupsPayload(roomCode)
+    : undefined;
+  let localPlayerBackup: Partial<PlayerRecord> | undefined;
+  if (!adminToken && typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem('steam_robotics_arena_session_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          playerId?: string;
+          playerBackup?: Partial<PlayerRecord>;
+        };
+        if (parsed.playerId === playerId && parsed.playerBackup) {
+          localPlayerBackup = parsed.playerBackup;
+        }
+      }
+    } catch {
+      // Ignore storage read error
+    }
+  }
   const res = await fetch(
     `/api/rooms/${encodeURIComponent(roomCode)}/players/${encodeURIComponent(playerId)}/report`,
-    { headers }
+    {
+      method: 'POST',
+      headers,
+      cache: 'no-store',
+      body: JSON.stringify({
+        knownPlayersBackup:
+          knownPlayersBackup && knownPlayersBackup.length > 0
+            ? knownPlayersBackup
+            : undefined,
+        playerBackup: localPlayerBackup,
+      }),
+    }
   );
   if (!res.ok) throw new Error('Failed to load standing report');
   return res.json();
@@ -254,6 +582,7 @@ export async function resetRoomScores(
     }
   );
   if (!res.ok) throw new Error('Admin PIN required to reset room');
+  clearAdminKnownCacheForRoom(roomCode);
   const data = await res.json();
   return data.snapshot;
 }
@@ -304,7 +633,8 @@ export async function fetchAdminMonitor(
   if (!res.ok) {
     throw new Error('Admin authentication required');
   }
-  return res.json();
+  const mon = (await res.json()) as AdminMonitorSnapshot;
+  return ingestAndStabilizeMonitor(mon);
 }
 
 export async function fetchAdminGuides(
@@ -396,6 +726,7 @@ export async function releaseAllStationsNextHeat(
   monitor: AdminMonitorSnapshot;
   snapshot: RoomSnapshot;
 }> {
+  const knownPlayersBackup = getKnownAdminBackupsPayload(roomCode);
   const res = await fetch(
     `/api/admin/rooms/${encodeURIComponent(roomCode)}/release-all-stations`,
     {
@@ -404,7 +735,7 @@ export async function releaseAllStationsNextHeat(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${adminToken}`,
       },
-      body: JSON.stringify({ confirmation }),
+      body: JSON.stringify({ confirmation, knownPlayersBackup }),
     }
   );
   if (!res.ok) {
@@ -413,7 +744,15 @@ export async function releaseAllStationsNextHeat(
       .catch(() => ({ error: 'Failed to release stations for next heat' }));
     throw new Error(err.error || 'Failed to release stations for next heat');
   }
-  return res.json();
+  const data = (await res.json()) as {
+    heatNumber: number;
+    monitor: AdminMonitorSnapshot;
+    snapshot: RoomSnapshot;
+  };
+  return {
+    ...data,
+    monitor: ingestAndStabilizeMonitor(data.monitor),
+  };
 }
 
 export async function releaseSinglePlayerStation(params: {
@@ -422,6 +761,14 @@ export async function releaseSinglePlayerStation(params: {
   removeRecord?: boolean;
   adminToken: string;
 }): Promise<{ monitor: AdminMonitorSnapshot; snapshot: RoomSnapshot }> {
+  if (params.removeRecord) {
+    const key = `${params.roomCode.trim().toUpperCase()}:${params.playerId}`;
+    adminKnownBackupsCache.delete(key);
+    adminKnownItemCache.delete(key);
+  }
+  const knownPlayersBackup = params.removeRecord
+    ? undefined
+    : getKnownAdminBackupsPayload(params.roomCode);
   const res = await fetch(
     `/api/admin/rooms/${encodeURIComponent(params.roomCode)}/players/${encodeURIComponent(params.playerId)}/release`,
     {
@@ -430,11 +777,21 @@ export async function releaseSinglePlayerStation(params: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${params.adminToken}`,
       },
-      body: JSON.stringify({ removeRecord: Boolean(params.removeRecord) }),
+      body: JSON.stringify({
+        removeRecord: Boolean(params.removeRecord),
+        knownPlayersBackup,
+      }),
     }
   );
   if (!res.ok) throw new Error('Failed to release player station');
-  return res.json();
+  const data = (await res.json()) as {
+    monitor: AdminMonitorSnapshot;
+    snapshot: RoomSnapshot;
+  };
+  return {
+    ...data,
+    monitor: ingestAndStabilizeMonitor(data.monitor),
+  };
 }
 
 export async function setActiveDefaultRoom(
@@ -535,6 +892,7 @@ export async function safeResetTournamentRoom(params: {
       .catch(() => ({ error: 'Failed to reset room safely' }));
     throw new Error(err.error || 'Failed to reset room safely');
   }
+  clearAdminKnownCacheForRoom(params.roomCode, params.categoryOnly);
   return res.json();
 }
 
@@ -808,6 +1166,10 @@ export class ArenaSocketClient {
         ? this.getRoomHints?.()
         : undefined;
 
+      const knownPlayersBackup = this.adminToken
+        ? getKnownAdminBackupsPayload(this.roomCode)
+        : undefined;
+
       const res = await fetch('/api/sync', {
         method: 'POST',
         headers,
@@ -819,6 +1181,10 @@ export class ArenaSocketClient {
           telemetry: telemetryToSend,
           playerBackup,
           roomHints,
+          knownPlayersBackup:
+            knownPlayersBackup && knownPlayersBackup.length > 0
+              ? knownPlayersBackup
+              : undefined,
         }),
       });
 
@@ -851,10 +1217,10 @@ export class ArenaSocketClient {
         this.onRoomsSummary?.(data.rooms);
       }
       if (data.snapshot) {
-        this.onSnapshot(data.snapshot);
+        this.onSnapshot(ingestAndStabilizeSnapshot(data.snapshot));
       }
       if (data.monitor) {
-        this.onAdminMonitor?.(data.monitor);
+        this.onAdminMonitor?.(ingestAndStabilizeMonitor(data.monitor));
       }
       if (data.stationReleased && this.playerId) {
         this.onStationReleased?.();

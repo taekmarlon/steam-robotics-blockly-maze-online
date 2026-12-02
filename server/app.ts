@@ -254,6 +254,13 @@ export function createArenaApp(options?: {
       });
     }
 
+    if (isAdmin && Array.isArray(req.body?.knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(
+        req.body.knownPlayersBackup,
+        requestedCode !== ALL_ROOMS_CODE ? requestedCode : undefined
+      );
+    }
+
     // If a client explicitly synced a custom room that isn't on this isolated tmp node yet,
     // never kick the student out or overwrite their screen with STEAM-101!
     if (
@@ -583,12 +590,21 @@ export function createArenaApp(options?: {
     }
   });
 
-  app.get('/api/rooms/:code/players/:playerId/report', (req, res) => {
+  const handlePlayerReport: express.RequestHandler = (req, res) => {
     try {
       const isAdmin = isAdminAuthenticated(req);
+      const code = normalizeRoomCode(String(req.params.code));
+      if (isAdmin && Array.isArray(req.body?.knownPlayersBackup)) {
+        store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+      } else if (
+        req.body?.playerBackup &&
+        typeof req.body.playerBackup === 'object'
+      ) {
+        store.rehydratePlayerOnColdNode(code, req.body.playerBackup);
+      }
       const report = store.getPlayerReport(
-        req.params.code,
-        req.params.playerId,
+        code,
+        String(req.params.playerId),
         { includeCode: isAdmin }
       );
       res.json(report);
@@ -597,7 +613,10 @@ export function createArenaApp(options?: {
         error: err instanceof Error ? err.message : 'Report not found',
       });
     }
-  });
+  };
+
+  app.get('/api/rooms/:code/players/:playerId/report', handlePlayerReport);
+  app.post('/api/rooms/:code/players/:playerId/report', handlePlayerReport);
 
   app.get('/api/rooms/:code/export.csv', requireAdmin, (req, res) => {
     const code = normalizeRoomCode(String(req.params.code));
@@ -707,6 +726,9 @@ export function createArenaApp(options?: {
         return;
       }
       const code = normalizeRoomCode(String(req.params.code));
+      if (Array.isArray(req.body?.knownPlayersBackup)) {
+        store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+      }
       const room = store.advanceHeat(code);
       hooks.onBroadcastStationRelease?.(code, { heatNumber: room.heatNumber });
       hooks.onBroadcastRoom?.(code);
@@ -727,6 +749,9 @@ export function createArenaApp(options?: {
       const code = normalizeRoomCode(String(req.params.code));
       const playerId = String(req.params.playerId);
       const removeRecord = Boolean(req.body?.removeRecord);
+      if (!removeRecord && Array.isArray(req.body?.knownPlayersBackup)) {
+        store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+      }
       store.releaseSinglePlayer(code, playerId, removeRecord);
       hooks.onBroadcastStationRelease?.(code, { targetPlayerId: playerId });
       hooks.onBroadcastRoom?.(code);
