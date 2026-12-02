@@ -67,6 +67,8 @@ export const HostPanelModal: React.FC<HostPanelModalProps> = ({
           <HostJoinLinksCard
             roomCode={roomCode}
             roomName={snapshot?.roomName}
+            lockedCategory={snapshot?.lockedCategory ?? null}
+            waitForHostStart={Boolean(snapshot?.waitForHostStart)}
             lanUrls={snapshot?.lanUrls ?? lanUrls}
           />
         ) : (

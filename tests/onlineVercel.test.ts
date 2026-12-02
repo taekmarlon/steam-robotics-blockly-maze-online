@@ -195,4 +195,65 @@ describe('Online / Vercel Serverless Compatibility', () => {
       }
     }
   });
+
+  it('auto-materializes custom invite rooms (e.g. SUN-CUP-G1-2) and rehydrates players on cold serverless-tmp nodes', () => {
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      // Node A: Host creates SUN-CUP-G1-2 ("SUNDAY CUP", locked to grade12)
+      // Node B (cold): Student opens ?join=SUN-CUP-G1-2&div=grade12&title=SUNDAY+CUP and joins!
+      const coldNodeB = new RoomStore(null);
+      expect(coldNodeB.hasRoom('SUN-CUP-G1-2')).toBe(false);
+
+      const { room, player } = coldNodeB.joinPlayer({
+        roomCode: 'SUN-CUP-G1-2',
+        name: 'lonv',
+        avatar: '🤖',
+        category: 'grade34', // room lock must enforce grade12!
+        requireExistingRoom: false,
+        roomName: 'SUNDAY CUP',
+        lockedCategory: 'grade12',
+        waitForHostStart: false,
+      });
+
+      expect(room.roomCode).toBe('SUN-CUP-G1-2');
+      expect(room.roomName).toBe('SUNDAY CUP');
+      expect(room.lockedCategory).toBe('grade12');
+      expect(player.category).toBe('grade12');
+
+      // Player solves Level 1 on Node B
+      const attempt = coldNodeB.recordLevelAttempt({
+        roomCode: 'SUN-CUP-G1-2',
+        playerId: player.id,
+        levelNumber: 1,
+        passed: true,
+        optimal: true,
+        blocksUsed: 2,
+        durationMs: 9000,
+        hintsUsed: 0,
+        code: 'moveForward();\nmoveForward();',
+      });
+
+      // Node C (another cold node): rehydrates player seamlessly from playerBackup!
+      const coldNodeC = new RoomStore(null);
+      const ok = coldNodeC.rehydratePlayerOnColdNode(
+        'SUN-CUP-G1-2',
+        attempt.player,
+        { roomName: 'SUNDAY CUP', lockedCategory: 'grade12' }
+      );
+      expect(ok).toBe(true);
+      const snapC = coldNodeC.getRoomSnapshot('SUN-CUP-G1-2', [
+        'https://steam-robotics-blockly-maze-online.vercel.app',
+      ]);
+      expect(snapC.playerCount).toBe(1);
+      expect(snapC.leaderboard[0].name).toBe('lonv');
+      expect(snapC.leaderboard[0].levelsCompleted).toBe(1);
+    } finally {
+      if (prevVercel === undefined) {
+        delete process.env.VERCEL;
+      } else {
+        process.env.VERCEL = prevVercel;
+      }
+    }
+  });
 });

@@ -9,6 +9,7 @@ interface HostJoinLinksCardProps {
   roomCode: string;
   roomName?: string;
   lockedCategory?: GradeCategory | null;
+  waitForHostStart?: boolean;
   lanUrls: string[];
 }
 
@@ -25,17 +26,23 @@ export function pickPreferredLanOrigin(lanUrls: string[]): string {
 export function buildStudentJoinUrl(
   roomCode: string,
   lanUrls: string[],
-  division?: GradeCategory
+  division?: GradeCategory,
+  roomName?: string,
+  waitForHostStart?: boolean
 ): string {
   const origin = pickPreferredLanOrigin(lanUrls);
-  const base = `${origin}/?join=${encodeURIComponent(roomCode)}`;
-  return division ? `${base}&div=${encodeURIComponent(division)}` : base;
+  const params = new URLSearchParams({ join: roomCode });
+  if (division) params.set('div', division);
+  if (roomName?.trim()) params.set('title', roomName.trim());
+  if (waitForHostStart) params.set('gate', '1');
+  return `${origin}/?${params.toString()}`;
 }
 
 export const HostJoinLinksCard: React.FC<HostJoinLinksCardProps> = ({
   roomCode,
   roomName,
   lockedCategory = null,
+  waitForHostStart = false,
   lanUrls,
 }) => {
   const [selectedQrVariant, setSelectedQrVariant] =
@@ -46,7 +53,19 @@ export const HostJoinLinksCard: React.FC<HostJoinLinksCardProps> = ({
   const origin = useMemo(() => pickPreferredLanOrigin(lanUrls), [lanUrls]);
 
   const linkItems = useMemo(() => {
-    const baseJoin = `${origin}/?join=${encodeURIComponent(roomCode)}`;
+    const cleanTitle = roomName?.trim() || undefined;
+    const buildJoin = (div?: GradeCategory) => {
+      const p = new URLSearchParams({ join: roomCode });
+      if (div) p.set('div', div);
+      if (cleanTitle) p.set('title', cleanTitle);
+      if (waitForHostStart) p.set('gate', '1');
+      return `${origin}/?${p.toString()}`;
+    };
+    const buildSpectate = (code: string) => {
+      const p = new URLSearchParams({ spectate: code });
+      if (code !== ALL_ROOMS_CODE && cleanTitle) p.set('title', cleanTitle);
+      return `${origin}/?${p.toString()}`;
+    };
 
     if (lockedCategory) {
       const cat = CATEGORY_MAP[lockedCategory];
@@ -55,21 +74,21 @@ export const HostJoinLinksCard: React.FC<HostJoinLinksCardProps> = ({
           key: 'universal' as LinkVariant,
           label: `${cat.gradeLabel} Dedicated Student Join Link (${cat.name})`,
           badgeColor: cat.accentColor,
-          url: baseJoin,
+          url: buildJoin(lockedCategory),
           hint: `Room is locked to ${cat.gradeLabel} — students only type Name & Start!`,
         },
         {
           key: 'spectator' as LinkVariant,
           label: `${roomCode} Leaderboard Only (Parents & Spectators)`,
           badgeColor: '#29B5E8',
-          url: `${origin}/?spectate=${encodeURIComponent(roomCode)}`,
+          url: buildSpectate(roomCode),
           hint: `Read-only live standings for ${roomCode} only`,
         },
         {
           key: 'spectator_all' as LinkVariant,
           label: 'All Simultaneous Links Combined Leaderboard (Parents & TV)',
           badgeColor: '#E63E8A',
-          url: `${origin}/?spectate=${ALL_ROOMS_CODE}`,
+          url: buildSpectate(ALL_ROOMS_CODE),
           hint: 'Watch ALL active tournament links together on one scoreboard!',
         },
       ];
@@ -79,7 +98,7 @@ export const HostJoinLinksCard: React.FC<HostJoinLinksCardProps> = ({
       key: cat.id as LinkVariant,
       label: `${cat.gradeLabel} Direct Join (${cat.name})`,
       badgeColor: cat.accentColor,
-      url: `${baseJoin}&div=${cat.id}`,
+      url: buildJoin(cat.id),
       hint: `Pre-locks ${cat.gradeLabel} — kids only type Name & Start!`,
     }));
 
@@ -88,7 +107,7 @@ export const HostJoinLinksCard: React.FC<HostJoinLinksCardProps> = ({
         key: 'universal' as LinkVariant,
         label: 'Universal Student Join Link (Google Meet Style)',
         badgeColor: '#1C1557',
-        url: baseJoin,
+        url: buildJoin(),
         hint: 'Students click link -> pick Grade & Name -> Start!',
       },
       ...divLinks,
@@ -96,18 +115,18 @@ export const HostJoinLinksCard: React.FC<HostJoinLinksCardProps> = ({
         key: 'spectator' as LinkVariant,
         label: `${roomCode} Spectator Leaderboard (View-Only)`,
         badgeColor: '#29B5E8',
-        url: `${origin}/?spectate=${encodeURIComponent(roomCode)}`,
+        url: buildSpectate(roomCode),
         hint: `Read-only live standings for ${roomCode}`,
       },
       {
         key: 'spectator_all' as LinkVariant,
         label: 'All Simultaneous Links Combined Leaderboard (Parents & TV)',
         badgeColor: '#E63E8A',
-        url: `${origin}/?spectate=${ALL_ROOMS_CODE}`,
+        url: buildSpectate(ALL_ROOMS_CODE),
         hint: 'Watch ALL active tournament links together on one scoreboard!',
       },
     ];
-  }, [origin, roomCode, lockedCategory]);
+  }, [origin, roomCode, roomName, lockedCategory, waitForHostStart]);
 
   const activeQrItem =
     linkItems.find((i) => i.key === selectedQrVariant) ?? linkItems[0];

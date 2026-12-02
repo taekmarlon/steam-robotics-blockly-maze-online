@@ -78,10 +78,18 @@ interface SavedSession {
 function parseUrlEntryParams(): {
   joinRoomCode: string | null;
   lockedDiv: GradeCategory | null;
+  invitedRoomTitle: string | null;
+  invitedWaitGate: boolean;
   spectateRoomCode: string | null;
 } {
   if (typeof window === 'undefined') {
-    return { joinRoomCode: null, lockedDiv: null, spectateRoomCode: null };
+    return {
+      joinRoomCode: null,
+      lockedDiv: null,
+      invitedRoomTitle: null,
+      invitedWaitGate: false,
+      spectateRoomCode: null,
+    };
   }
   const params = new URLSearchParams(window.location.search);
   const pathMatch = window.location.pathname.match(/^\/join\/([A-Za-z0-9-]+)/);
@@ -91,6 +99,9 @@ function parseUrlEntryParams(): {
     rawDiv === 'grade12' || rawDiv === 'grade34' || rawDiv === 'grade56'
       ? rawDiv
       : null;
+  const rawTitle = params.get('title');
+  const invitedRoomTitle = rawTitle ? rawTitle.trim().slice(0, 60) || null : null;
+  const invitedWaitGate = params.get('gate') === '1';
   const rawSpectate = params.get('spectate');
 
   const clean = (val: string | null): string | null => {
@@ -106,6 +117,8 @@ function parseUrlEntryParams(): {
   return {
     joinRoomCode: clean(rawJoin),
     lockedDiv,
+    invitedRoomTitle,
+    invitedWaitGate,
     spectateRoomCode: clean(rawSpectate),
   };
 }
@@ -142,6 +155,10 @@ export const App: React.FC = () => {
     createInitialIntroMotion()
   );
 
+  const playerRef = useRef<PlayerRecord | null>(null);
+  playerRef.current = player;
+  const snapshotRef = useRef<RoomSnapshot | null>(null);
+  snapshotRef.current = snapshot;
   const socketRef = useRef<ArenaSocketClient | null>(null);
   const lastKnownHeatRef = useRef<{
     roomCode: string;
@@ -301,12 +318,33 @@ export const App: React.FC = () => {
       },
       (nextRooms) => {
         setExistingRooms(nextRooms);
-      }
+      },
+      () => playerRef.current,
+      () => ({
+        roomName:
+          snapshotRef.current?.roomName ||
+          urlEntry.invitedRoomTitle ||
+          undefined,
+        lockedCategory:
+          snapshotRef.current?.lockedCategory ?? urlEntry.lockedDiv ?? null,
+        waitForHostStart:
+          snapshotRef.current?.waitForHostStart ?? urlEntry.invitedWaitGate,
+      })
     );
     client.connect();
     socketRef.current = client;
 
-    void fetchRoomSnapshot(roomCode)
+    void fetchRoomSnapshot(roomCode, {
+      roomName:
+        roomCode === urlEntry.joinRoomCode ||
+        roomCode === urlEntry.spectateRoomCode
+          ? urlEntry.invitedRoomTitle
+          : null,
+      lockedCategory:
+        roomCode === urlEntry.joinRoomCode ? urlEntry.lockedDiv : null,
+      waitForHostStart:
+        roomCode === urlEntry.joinRoomCode ? urlEntry.invitedWaitGate : false,
+    })
       .then((snap) => {
         setSnapshot(snap);
         setLanUrls(snap.lanUrls);
@@ -371,7 +409,15 @@ export const App: React.FC = () => {
     setJoining(true);
     setJoinError(null);
     try {
-      const res = await joinRoom(params);
+      const isInviteRoom = params.roomCode === urlEntry.joinRoomCode;
+      const res = await joinRoom({
+        ...params,
+        roomName: isInviteRoom
+          ? urlEntry.invitedRoomTitle ?? undefined
+          : undefined,
+        lockedCategory: isInviteRoom ? urlEntry.lockedDiv : undefined,
+        waitForHostStart: isInviteRoom ? urlEntry.invitedWaitGate : undefined,
+      });
       setPlayer(res.player);
       setRoomCode(res.player.roomCode);
       setCurrentLevelNumber(res.player.currentLevel);
@@ -437,6 +483,7 @@ export const App: React.FC = () => {
         roomCode,
         playerId: player.id,
         ...params,
+        playerBackup: player,
       });
       setPlayer(res.player);
       setSnapshot(res.snapshot);
@@ -642,6 +689,9 @@ export const App: React.FC = () => {
               ? snapshot.roomName
               : null) ||
             targetRoomSummary?.roomName ||
+            (joinableRoomCode === urlEntry.joinRoomCode
+              ? urlEntry.invitedRoomTitle
+              : null) ||
             `STEAM Arena ${joinableRoomCode}`
           }
           joinedViaInviteLink={Boolean(urlEntry.joinRoomCode)}
@@ -658,7 +708,9 @@ export const App: React.FC = () => {
               ? snapshot.waitForHostStart
               : undefined) ??
             targetRoomSummary?.waitForHostStart ??
-            false
+            (joinableRoomCode === urlEntry.joinRoomCode
+              ? urlEntry.invitedWaitGate
+              : false)
           }
           hostMatchStarted={
             (snapshot && !snapshot.isMultiRoomAggregate

@@ -116,6 +116,9 @@ export async function joinRoom(params: {
   category: GradeCategory;
   playerId?: string;
   isSessionResume?: boolean;
+  roomName?: string;
+  lockedCategory?: GradeCategory | null;
+  waitForHostStart?: boolean;
 }): Promise<JoinResponse> {
   const res = await fetch(
     `/api/rooms/${encodeURIComponent(params.roomCode)}/join`,
@@ -128,6 +131,9 @@ export async function joinRoom(params: {
         category: params.category,
         playerId: params.playerId,
         isSessionResume: Boolean(params.isSessionResume),
+        roomName: params.roomName,
+        lockedCategory: params.lockedCategory ?? null,
+        waitForHostStart: params.waitForHostStart,
       }),
     }
   );
@@ -138,9 +144,21 @@ export async function joinRoom(params: {
   return res.json();
 }
 
-export async function fetchRoomSnapshot(roomCode: string): Promise<RoomSnapshot> {
+export async function fetchRoomSnapshot(
+  roomCode: string,
+  hints?: {
+    roomName?: string | null;
+    lockedCategory?: GradeCategory | null;
+    waitForHostStart?: boolean;
+  }
+): Promise<RoomSnapshot> {
+  const qs = new URLSearchParams();
+  if (hints?.roomName?.trim()) qs.set('title', hints.roomName.trim());
+  if (hints?.lockedCategory) qs.set('div', hints.lockedCategory);
+  if (hints?.waitForHostStart) qs.set('gate', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const res = await fetch(
-    `/api/rooms/${encodeURIComponent(roomCode)}/snapshot`,
+    `/api/rooms/${encodeURIComponent(roomCode)}/snapshot${suffix}`,
     { cache: 'no-store' }
   );
   if (!res.ok) throw new Error('Failed to load room snapshot');
@@ -159,6 +177,7 @@ export async function submitLevelAttempt(params: {
   code: string;
   failureStatus?: LivePlayerStatus;
   errorMessage?: string | null;
+  playerBackup?: PlayerRecord;
 }): Promise<AttemptResponse> {
   const res = await fetch(
     `/api/rooms/${encodeURIComponent(params.roomCode)}/attempt`,
@@ -176,6 +195,7 @@ export async function submitLevelAttempt(params: {
         code: params.code,
         failureStatus: params.failureStatus,
         errorMessage: params.errorMessage,
+        playerBackup: params.playerBackup,
       }),
     }
   );
@@ -635,6 +655,7 @@ export class ArenaSocketClient {
   private usingCloudHttp = false;
   private pendingLevel: number | undefined = undefined;
   private pendingTelemetry: TelemetryPayload | undefined = undefined;
+  private sendPlayerBackupNextTick = false;
   private visibilityListener: (() => void) | null = null;
 
   constructor(
@@ -645,7 +666,13 @@ export class ArenaSocketClient {
     private onAdminMonitor?: (monitor: AdminMonitorSnapshot) => void,
     private onConnectionChange?: (connected: boolean) => void,
     private onStationReleased?: () => void,
-    private onRoomsSummary?: (rooms: RoomSummaryItem[]) => void
+    private onRoomsSummary?: (rooms: RoomSummaryItem[]) => void,
+    private getPlayerBackup?: () => PlayerRecord | null,
+    private getRoomHints?: () => {
+      roomName?: string;
+      lockedCategory?: GradeCategory | null;
+      waitForHostStart?: boolean;
+    }
   ) {}
 
   connect(): void {
@@ -757,8 +784,10 @@ export class ArenaSocketClient {
 
     const levelToSend = this.pendingLevel;
     const telemetryToSend = this.pendingTelemetry;
+    const includeBackup = this.sendPlayerBackupNextTick;
     this.pendingLevel = undefined;
     this.pendingTelemetry = undefined;
+    this.sendPlayerBackupNextTick = false;
 
     try {
       const headers: Record<string, string> = {
@@ -767,6 +796,11 @@ export class ArenaSocketClient {
       if (this.adminToken) {
         headers.Authorization = `Bearer ${this.adminToken}`;
       }
+
+      const playerBackup = includeBackup
+        ? (this.getPlayerBackup?.() ?? undefined)
+        : undefined;
+      const roomHints = includeBackup ? this.getRoomHints?.() : undefined;
 
       const res = await fetch('/api/sync', {
         method: 'POST',
@@ -777,6 +811,8 @@ export class ArenaSocketClient {
           playerId: this.playerId,
           levelNumber: levelToSend,
           telemetry: telemetryToSend,
+          playerBackup,
+          roomHints,
         }),
       });
 
@@ -798,6 +834,10 @@ export class ArenaSocketClient {
       this.onConnectionChange?.(true);
 
       if (data.transientNodeMiss) {
+        if (!includeBackup && this.getPlayerBackup?.()) {
+          this.sendPlayerBackupNextTick = true;
+          this.scheduleQuickCloudFlush();
+        }
         return;
       }
 

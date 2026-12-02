@@ -279,6 +279,7 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
         roomCode={roomCode}
         roomName={monitorData?.roomName}
         lockedCategory={monitorData?.lockedCategory ?? null}
+        waitForHostStart={Boolean(monitorData?.waitForHostStart)}
         lanUrls={monitorData?.lanUrls ?? lanUrls}
       />
 

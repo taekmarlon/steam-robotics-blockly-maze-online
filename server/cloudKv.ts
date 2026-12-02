@@ -10,19 +10,60 @@ import Redis from 'ioredis';
  */
 
 function getRestCredentials(): { url: string; token: string } | null {
-  const url =
+  const directUrl =
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
-  const token =
+  const directToken =
     process.env.KV_REST_API_TOKEN ||
     process.env.UPSTASH_REDIS_REST_TOKEN ||
     '';
-  if (!url.trim() || !token.trim()) return null;
-  return { url: url.trim().replace(/\/$/, ''), token: token.trim() };
+  if (directUrl.trim() && directToken.trim()) {
+    return {
+      url: directUrl.trim().replace(/\/$/, ''),
+      token: directToken.trim(),
+    };
+  }
+
+  // Auto-discover custom-prefixed Vercel Marketplace Upstash / KV env vars (e.g. STORAGE_REST_API_URL)
+  for (const [key, val] of Object.entries(process.env)) {
+    if (!val?.trim()) continue;
+    if (key.endsWith('_REST_API_URL')) {
+      const prefix = key.slice(0, -'_REST_API_URL'.length);
+      const matchingToken = process.env[`${prefix}_REST_API_TOKEN`];
+      if (matchingToken?.trim()) {
+        return {
+          url: val.trim().replace(/\/$/, ''),
+          token: matchingToken.trim(),
+        };
+      }
+    }
+    if (key.endsWith('_REDIS_REST_URL')) {
+      const prefix = key.slice(0, -'_REDIS_REST_URL'.length);
+      const matchingToken = process.env[`${prefix}_REDIS_REST_TOKEN`];
+      if (matchingToken?.trim()) {
+        return {
+          url: val.trim().replace(/\/$/, ''),
+          token: matchingToken.trim(),
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function getRedisTcpUrl(): string | null {
-  const raw = process.env.REDIS_URL || process.env.KV_URL || '';
-  return raw.trim() ? raw.trim() : null;
+  const direct = process.env.REDIS_URL || process.env.KV_URL || '';
+  if (direct.trim()) return direct.trim();
+
+  for (const [key, val] of Object.entries(process.env)) {
+    if (
+      val?.trim() &&
+      (key.endsWith('_REDIS_URL') || key.endsWith('_KV_URL')) &&
+      (val.startsWith('redis://') || val.startsWith('rediss://'))
+    ) {
+      return val.trim();
+    }
+  }
+  return null;
 }
 
 const globalRedisRef = globalThis as unknown as {

@@ -634,9 +634,128 @@ export class RoomStore {
     return { stationReleased: false };
   }
 
-  getOrCreateRoom(roomCodeInput: string): RoomData {
+  getOrCreateRoom(
+    roomCodeInput: string,
+    hintOpts?: {
+      roomName?: string;
+      lockedCategory?: GradeCategory | null;
+      waitForHostStart?: boolean;
+    }
+  ): RoomData {
     const code = normalizeRoomCode(roomCodeInput);
-    return this.rooms.get(code) ?? this.createRoom(code);
+    const existing = this.rooms.get(code);
+    if (existing) return existing;
+    return this.createRoom(code, hintOpts?.roomName, {
+      setActiveDefault: false,
+      waitForHostStart: Boolean(hintOpts?.waitForHostStart),
+      lockedCategory: hintOpts?.lockedCategory ?? null,
+    });
+  }
+
+  /**
+   * Restores a student's active session & solved levels onto a cold `serverless-tmp`
+   * container if that container had not seen the room/player yet (never overrides resets or releases).
+   */
+  rehydratePlayerOnColdNode(
+    roomCodeInput: string,
+    backup: Partial<PlayerRecord> | undefined | null,
+    roomHints?: {
+      roomName?: string;
+      lockedCategory?: GradeCategory | null;
+      waitForHostStart?: boolean;
+    }
+  ): boolean {
+    if (!backup || typeof backup.id !== 'string' || !backup.id.trim()) {
+      return false;
+    }
+    if (this.getStorageMode() !== 'serverless-tmp') {
+      return false;
+    }
+    const code = normalizeRoomCode(roomCodeInput);
+    const room = this.getOrCreateRoom(code, roomHints);
+    if (room.lastResetAt) {
+      return false;
+    }
+    const existing = room.players[backup.id];
+    if (existing) {
+      return !existing.releasedByTeacher;
+    }
+    if (!backup.name || !backup.category || !isValidCategory(backup.category)) {
+      return false;
+    }
+    const cleanName = sanitizePlayerName(backup.name);
+    if (!cleanName) return false;
+
+    const enforcedCategory = room.lockedCategory ?? backup.category;
+    const baseLevels = createInitialLevelsMap(enforcedCategory);
+    if (backup.levels && typeof backup.levels === 'object') {
+      for (let i = 1; i <= 20; i++) {
+        const src = backup.levels[i];
+        if (src && typeof src === 'object') {
+          baseLevels[i] = {
+            ...baseLevels[i],
+            status:
+              src.status === 'optimal' ||
+              src.status === 'passed' ||
+              src.status === 'attempted'
+                ? src.status
+                : 'not_started',
+            bestBlocks:
+              typeof src.bestBlocks === 'number' ? src.bestBlocks : null,
+            attempts:
+              typeof src.attempts === 'number'
+                ? Math.max(0, Math.floor(src.attempts))
+                : 0,
+            hintsUsed:
+              typeof src.hintsUsed === 'number'
+                ? Math.max(0, Math.floor(src.hintsUsed))
+                : 0,
+            bestTimeMs:
+              typeof src.bestTimeMs === 'number' ? src.bestTimeMs : null,
+            pointsEarned:
+              typeof src.pointsEarned === 'number'
+                ? Math.max(0, Math.floor(src.pointsEarned))
+                : 0,
+            lastCode:
+              typeof src.lastCode === 'string'
+                ? src.lastCode.slice(0, 4000)
+                : '',
+            completedAt:
+              typeof src.completedAt === 'string' ? src.completedAt : null,
+          };
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const clampedLvl =
+      typeof backup.currentLevel === 'number'
+        ? Math.max(1, Math.min(20, Math.floor(backup.currentLevel)))
+        : 1;
+
+    const restored: PlayerRecord = {
+      id: backup.id,
+      name: cleanName,
+      avatar: (backup.avatar || '🤖').slice(0, 8),
+      category: enforcedCategory,
+      roomCode: room.roomCode,
+      isBot: false,
+      releasedByTeacher: false,
+      connected: true,
+      currentLevel: clampedLvl,
+      joinedAt: typeof backup.joinedAt === 'string' ? backup.joinedAt : now,
+      lastActiveAt: now,
+      levels: baseLevels,
+      telemetry: createInitialTelemetry(clampedLvl),
+    };
+
+    this.rooms.set(room.roomCode, {
+      ...room,
+      players: { ...room.players, [restored.id]: restored },
+    });
+    this.heartbeats.set(`${room.roomCode}:${restored.id}`, Date.now());
+    this.saveToDisk(room.roomCode);
+    return true;
   }
 
   joinPlayer(params: {
@@ -649,6 +768,9 @@ export class RoomStore {
     allowCategorySwitch?: boolean;
     requireExistingRoom?: boolean;
     isSessionResume?: boolean;
+    roomName?: string;
+    lockedCategory?: GradeCategory | null;
+    waitForHostStart?: boolean;
   }): { room: RoomData; player: PlayerRecord } {
     const normalizedCode = normalizeRoomCode(params.roomCode);
     if (params.requireExistingRoom && !this.rooms.has(normalizedCode)) {
@@ -656,11 +778,25 @@ export class RoomStore {
         `Room "${normalizedCode}" does not exist. Please open the Host's official invite link.`
       );
     }
-    const room = this.getOrCreateRoom(normalizedCode);
+    const roomExistedBefore = this.rooms.has(normalizedCode);
+    const room = this.getOrCreateRoom(normalizedCode, {
+      roomName: params.roomName,
+      lockedCategory: params.lockedCategory ?? null,
+      waitForHostStart: params.waitForHostStart,
+    });
     if (params.isSessionResume && params.playerId) {
       const existing = room.players[params.playerId];
-      if (!existing || existing.releasedByTeacher) {
+      if (existing?.releasedByTeacher) {
         throw new Error('Station session was released by Host');
+      }
+      if (!existing) {
+        const isColdTmpNode =
+          this.getStorageMode() === 'serverless-tmp' &&
+          !room.lastResetAt &&
+          (!roomExistedBefore || Object.keys(room.players).length === 0);
+        if (!isColdTmpNode) {
+          throw new Error('Station session was released by Host');
+        }
       }
     }
     const enforcedCategory = room.lockedCategory ?? params.category;

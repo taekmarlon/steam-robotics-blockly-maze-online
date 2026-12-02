@@ -226,6 +226,34 @@ export function createArenaApp(options?: {
     const rawRoom = explicitRawRoom || store.getActiveDefaultRoom().roomCode;
     const requestedCode = normalizeRoomCode(rawRoom);
 
+    // If a client retried /api/sync with playerBackup after a cold-container miss,
+    // rehydrate the room & player seamlessly onto this serverless node!
+    if (
+      explicitRawRoom &&
+      requestedCode !== ALL_ROOMS_CODE &&
+      req.body?.playerBackup &&
+      typeof req.body.playerBackup === 'object'
+    ) {
+      const hints =
+        req.body?.roomHints && typeof req.body.roomHints === 'object'
+          ? (req.body.roomHints as {
+              roomName?: string;
+              lockedCategory?: string;
+              waitForHostStart?: boolean;
+            })
+          : undefined;
+      store.rehydratePlayerOnColdNode(requestedCode, req.body.playerBackup, {
+        roomName:
+          typeof hints?.roomName === 'string' ? hints.roomName : undefined,
+        lockedCategory:
+          typeof hints?.lockedCategory === 'string' &&
+          isValidCategory(hints.lockedCategory)
+            ? hints.lockedCategory
+            : null,
+        waitForHostStart: Boolean(hints?.waitForHostStart),
+      });
+    }
+
     // If a client explicitly synced a custom room that isn't on this isolated tmp node yet,
     // never kick the student out or overwrite their screen with STEAM-101!
     if (
@@ -399,11 +427,17 @@ export function createArenaApp(options?: {
 
   app.get('/api/rooms/:code/snapshot', (req, res) => {
     const code = normalizeRoomCode(req.params.code);
-    if (!store.hasRoom(code)) {
-      res.status(404).json({
-        error: `Room "${code}" does not exist. Please use the Host's official invite link.`,
+    if (code !== ALL_ROOMS_CODE && !store.hasRoom(code)) {
+      const rawTitle =
+        typeof req.query.title === 'string' ? req.query.title.trim() : undefined;
+      const rawDiv =
+        typeof req.query.div === 'string' ? req.query.div.trim() : '';
+      const rawGate = req.query.gate === '1' || req.query.gate === 'true';
+      store.getOrCreateRoom(code, {
+        roomName: rawTitle || undefined,
+        lockedCategory: isValidCategory(rawDiv) ? rawDiv : null,
+        waitForHostStart: rawGate,
       });
-      return;
     }
     const snapshot = store.getRoomSnapshot(code, resolveShareUrls(req, port));
     res.json(snapshot);
@@ -412,8 +446,16 @@ export function createArenaApp(options?: {
   app.post('/api/rooms/:code/join', (req, res) => {
     try {
       const urls = resolveShareUrls(req, port);
-      const { name, avatar, category, playerId, isSessionResume } =
-        req.body ?? {};
+      const {
+        name,
+        avatar,
+        category,
+        playerId,
+        isSessionResume,
+        roomName,
+        lockedCategory,
+        waitForHostStart,
+      } = req.body ?? {};
       if (typeof name !== 'string' || !name.trim()) {
         res.status(400).json({ error: 'Player name is required' });
         return;
@@ -425,14 +467,24 @@ export function createArenaApp(options?: {
         return;
       }
 
+      const validLockedCategory =
+        typeof lockedCategory === 'string' && isValidCategory(lockedCategory)
+          ? lockedCategory
+          : null;
+
       const { room, player } = store.joinPlayer({
         roomCode: req.params.code,
         name,
         avatar: typeof avatar === 'string' ? avatar : '🤖',
         category,
         playerId: typeof playerId === 'string' ? playerId : undefined,
-        requireExistingRoom: true,
+        // Never fail invite-link joins with "Room does not exist" across serverless containers!
+        requireExistingRoom: false,
         isSessionResume: Boolean(isSessionResume),
+        roomName: typeof roomName === 'string' ? roomName : undefined,
+        lockedCategory: validLockedCategory,
+        waitForHostStart:
+          typeof waitForHostStart === 'boolean' ? waitForHostStart : undefined,
       });
 
       hooks.onBroadcastRoom?.(room.roomCode);
@@ -451,6 +503,9 @@ export function createArenaApp(options?: {
     try {
       const urls = resolveShareUrls(req, port);
       const normalized = normalizeRoomCode(req.params.code);
+      if (req.body?.playerBackup && typeof req.body.playerBackup === 'object') {
+        store.rehydratePlayerOnColdNode(normalized, req.body.playerBackup);
+      }
       if (!store.hasRoom(normalized)) {
         res.status(404).json({ error: 'Competition room not found' });
         return;

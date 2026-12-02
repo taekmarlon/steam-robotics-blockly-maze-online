@@ -3024,14 +3024,48 @@ var ALL_ROOMS_CODE = "ALL-ROOMS";
 // server/cloudKv.ts
 import Redis from "ioredis";
 function getRestCredentials() {
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
-  if (!url.trim() || !token.trim()) return null;
-  return { url: url.trim().replace(/\/$/, ""), token: token.trim() };
+  const directUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
+  const directToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
+  if (directUrl.trim() && directToken.trim()) {
+    return {
+      url: directUrl.trim().replace(/\/$/, ""),
+      token: directToken.trim()
+    };
+  }
+  for (const [key, val] of Object.entries(process.env)) {
+    if (!val?.trim()) continue;
+    if (key.endsWith("_REST_API_URL")) {
+      const prefix = key.slice(0, -"_REST_API_URL".length);
+      const matchingToken = process.env[`${prefix}_REST_API_TOKEN`];
+      if (matchingToken?.trim()) {
+        return {
+          url: val.trim().replace(/\/$/, ""),
+          token: matchingToken.trim()
+        };
+      }
+    }
+    if (key.endsWith("_REDIS_REST_URL")) {
+      const prefix = key.slice(0, -"_REDIS_REST_URL".length);
+      const matchingToken = process.env[`${prefix}_REDIS_REST_TOKEN`];
+      if (matchingToken?.trim()) {
+        return {
+          url: val.trim().replace(/\/$/, ""),
+          token: matchingToken.trim()
+        };
+      }
+    }
+  }
+  return null;
 }
 function getRedisTcpUrl() {
-  const raw = process.env.REDIS_URL || process.env.KV_URL || "";
-  return raw.trim() ? raw.trim() : null;
+  const direct = process.env.REDIS_URL || process.env.KV_URL || "";
+  if (direct.trim()) return direct.trim();
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val?.trim() && (key.endsWith("_REDIS_URL") || key.endsWith("_KV_URL")) && (val.startsWith("redis://") || val.startsWith("rediss://"))) {
+      return val.trim();
+    }
+  }
+  return null;
 }
 var globalRedisRef = globalThis;
 function getIoRedisClient() {
@@ -3859,9 +3893,85 @@ var RoomStore = class {
     }
     return { stationReleased: false };
   }
-  getOrCreateRoom(roomCodeInput) {
+  getOrCreateRoom(roomCodeInput, hintOpts) {
     const code = normalizeRoomCode(roomCodeInput);
-    return this.rooms.get(code) ?? this.createRoom(code);
+    const existing = this.rooms.get(code);
+    if (existing) return existing;
+    return this.createRoom(code, hintOpts?.roomName, {
+      setActiveDefault: false,
+      waitForHostStart: Boolean(hintOpts?.waitForHostStart),
+      lockedCategory: hintOpts?.lockedCategory ?? null
+    });
+  }
+  /**
+   * Restores a student's active session & solved levels onto a cold `serverless-tmp`
+   * container if that container had not seen the room/player yet (never overrides resets or releases).
+   */
+  rehydratePlayerOnColdNode(roomCodeInput, backup, roomHints) {
+    if (!backup || typeof backup.id !== "string" || !backup.id.trim()) {
+      return false;
+    }
+    if (this.getStorageMode() !== "serverless-tmp") {
+      return false;
+    }
+    const code = normalizeRoomCode(roomCodeInput);
+    const room = this.getOrCreateRoom(code, roomHints);
+    if (room.lastResetAt) {
+      return false;
+    }
+    const existing = room.players[backup.id];
+    if (existing) {
+      return !existing.releasedByTeacher;
+    }
+    if (!backup.name || !backup.category || !isValidCategory(backup.category)) {
+      return false;
+    }
+    const cleanName = sanitizePlayerName(backup.name);
+    if (!cleanName) return false;
+    const enforcedCategory = room.lockedCategory ?? backup.category;
+    const baseLevels = createInitialLevelsMap(enforcedCategory);
+    if (backup.levels && typeof backup.levels === "object") {
+      for (let i = 1; i <= 20; i++) {
+        const src = backup.levels[i];
+        if (src && typeof src === "object") {
+          baseLevels[i] = {
+            ...baseLevels[i],
+            status: src.status === "optimal" || src.status === "passed" || src.status === "attempted" ? src.status : "not_started",
+            bestBlocks: typeof src.bestBlocks === "number" ? src.bestBlocks : null,
+            attempts: typeof src.attempts === "number" ? Math.max(0, Math.floor(src.attempts)) : 0,
+            hintsUsed: typeof src.hintsUsed === "number" ? Math.max(0, Math.floor(src.hintsUsed)) : 0,
+            bestTimeMs: typeof src.bestTimeMs === "number" ? src.bestTimeMs : null,
+            pointsEarned: typeof src.pointsEarned === "number" ? Math.max(0, Math.floor(src.pointsEarned)) : 0,
+            lastCode: typeof src.lastCode === "string" ? src.lastCode.slice(0, 4e3) : "",
+            completedAt: typeof src.completedAt === "string" ? src.completedAt : null
+          };
+        }
+      }
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const clampedLvl = typeof backup.currentLevel === "number" ? Math.max(1, Math.min(20, Math.floor(backup.currentLevel))) : 1;
+    const restored = {
+      id: backup.id,
+      name: cleanName,
+      avatar: (backup.avatar || "\u{1F916}").slice(0, 8),
+      category: enforcedCategory,
+      roomCode: room.roomCode,
+      isBot: false,
+      releasedByTeacher: false,
+      connected: true,
+      currentLevel: clampedLvl,
+      joinedAt: typeof backup.joinedAt === "string" ? backup.joinedAt : now,
+      lastActiveAt: now,
+      levels: baseLevels,
+      telemetry: createInitialTelemetry(clampedLvl)
+    };
+    this.rooms.set(room.roomCode, {
+      ...room,
+      players: { ...room.players, [restored.id]: restored }
+    });
+    this.heartbeats.set(`${room.roomCode}:${restored.id}`, Date.now());
+    this.saveToDisk(room.roomCode);
+    return true;
   }
   joinPlayer(params) {
     const normalizedCode = normalizeRoomCode(params.roomCode);
@@ -3870,11 +3980,22 @@ var RoomStore = class {
         `Room "${normalizedCode}" does not exist. Please open the Host's official invite link.`
       );
     }
-    const room = this.getOrCreateRoom(normalizedCode);
+    const roomExistedBefore = this.rooms.has(normalizedCode);
+    const room = this.getOrCreateRoom(normalizedCode, {
+      roomName: params.roomName,
+      lockedCategory: params.lockedCategory ?? null,
+      waitForHostStart: params.waitForHostStart
+    });
     if (params.isSessionResume && params.playerId) {
       const existing = room.players[params.playerId];
-      if (!existing || existing.releasedByTeacher) {
+      if (existing?.releasedByTeacher) {
         throw new Error("Station session was released by Host");
+      }
+      if (!existing) {
+        const isColdTmpNode = this.getStorageMode() === "serverless-tmp" && !room.lastResetAt && (!roomExistedBefore || Object.keys(room.players).length === 0);
+        if (!isColdTmpNode) {
+          throw new Error("Station session was released by Host");
+        }
       }
     }
     const enforcedCategory = room.lockedCategory ?? params.category;
@@ -4965,6 +5086,14 @@ function createArenaApp(options) {
     const explicitRawRoom = (typeof req.body?.room === "string" && req.body.room.trim() ? req.body.room : null) || (typeof req.query.room === "string" && req.query.room.trim() ? req.query.room : null);
     const rawRoom = explicitRawRoom || store.getActiveDefaultRoom().roomCode;
     const requestedCode = normalizeRoomCode(rawRoom);
+    if (explicitRawRoom && requestedCode !== ALL_ROOMS_CODE && req.body?.playerBackup && typeof req.body.playerBackup === "object") {
+      const hints = req.body?.roomHints && typeof req.body.roomHints === "object" ? req.body.roomHints : void 0;
+      store.rehydratePlayerOnColdNode(requestedCode, req.body.playerBackup, {
+        roomName: typeof hints?.roomName === "string" ? hints.roomName : void 0,
+        lockedCategory: typeof hints?.lockedCategory === "string" && isValidCategory(hints.lockedCategory) ? hints.lockedCategory : null,
+        waitForHostStart: Boolean(hints?.waitForHostStart)
+      });
+    }
     if (explicitRawRoom && requestedCode !== ALL_ROOMS_CODE && !store.hasRoom(requestedCode)) {
       res.json({
         ok: true,
@@ -5091,11 +5220,15 @@ function createArenaApp(options) {
   });
   app.get("/api/rooms/:code/snapshot", (req, res) => {
     const code = normalizeRoomCode(req.params.code);
-    if (!store.hasRoom(code)) {
-      res.status(404).json({
-        error: `Room "${code}" does not exist. Please use the Host's official invite link.`
+    if (code !== ALL_ROOMS_CODE && !store.hasRoom(code)) {
+      const rawTitle = typeof req.query.title === "string" ? req.query.title.trim() : void 0;
+      const rawDiv = typeof req.query.div === "string" ? req.query.div.trim() : "";
+      const rawGate = req.query.gate === "1" || req.query.gate === "true";
+      store.getOrCreateRoom(code, {
+        roomName: rawTitle || void 0,
+        lockedCategory: isValidCategory(rawDiv) ? rawDiv : null,
+        waitForHostStart: rawGate
       });
-      return;
     }
     const snapshot = store.getRoomSnapshot(code, resolveShareUrls(req, port));
     res.json(snapshot);
@@ -5103,7 +5236,16 @@ function createArenaApp(options) {
   app.post("/api/rooms/:code/join", (req, res) => {
     try {
       const urls = resolveShareUrls(req, port);
-      const { name, avatar, category, playerId, isSessionResume } = req.body ?? {};
+      const {
+        name,
+        avatar,
+        category,
+        playerId,
+        isSessionResume,
+        roomName,
+        lockedCategory,
+        waitForHostStart
+      } = req.body ?? {};
       if (typeof name !== "string" || !name.trim()) {
         res.status(400).json({ error: "Player name is required" });
         return;
@@ -5112,14 +5254,19 @@ function createArenaApp(options) {
         res.status(400).json({ error: "Category must be grade12, grade34, or grade56" });
         return;
       }
+      const validLockedCategory = typeof lockedCategory === "string" && isValidCategory(lockedCategory) ? lockedCategory : null;
       const { room, player } = store.joinPlayer({
         roomCode: req.params.code,
         name,
         avatar: typeof avatar === "string" ? avatar : "\u{1F916}",
         category,
         playerId: typeof playerId === "string" ? playerId : void 0,
-        requireExistingRoom: true,
-        isSessionResume: Boolean(isSessionResume)
+        // Never fail invite-link joins with "Room does not exist" across serverless containers!
+        requireExistingRoom: false,
+        isSessionResume: Boolean(isSessionResume),
+        roomName: typeof roomName === "string" ? roomName : void 0,
+        lockedCategory: validLockedCategory,
+        waitForHostStart: typeof waitForHostStart === "boolean" ? waitForHostStart : void 0
       });
       hooks.onBroadcastRoom?.(room.roomCode);
       res.json({
@@ -5134,6 +5281,9 @@ function createArenaApp(options) {
     try {
       const urls = resolveShareUrls(req, port);
       const normalized = normalizeRoomCode(req.params.code);
+      if (req.body?.playerBackup && typeof req.body.playerBackup === "object") {
+        store.rehydratePlayerOnColdNode(normalized, req.body.playerBackup);
+      }
       if (!store.hasRoom(normalized)) {
         res.status(404).json({ error: "Competition room not found" });
         return;
