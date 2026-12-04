@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { createArenaApp } from '../server/app';
 import { RoomStore } from '../server/roomStore';
 import { calculateLevelPoints } from '../server/scoring';
 import { buildStudentJoinUrl } from '../src/components/HostJoinLinksCard';
+import { inferSuggestedCategoryFromRoom } from '../src/components/LobbyScreen';
 import { pickBestSpectatorUrl } from '../src/components/SpectatorQrCard';
+import {
+  computePlayerTimerState,
+  formatCountdownMs,
+} from '../src/shared/matchTimer';
 
 describe('Competitive Scoring, Live Telemetry & Admin Monitoring', () => {
   it('awards base + optimal + first-try + speed bonuses cleanly', () => {
@@ -395,5 +401,140 @@ describe('Competitive Scoring, Live Telemetry & Admin Monitoring', () => {
     expect(divReset.releasedPlayerIds).toEqual([m12.id]);
     expect(Object.keys(divReset.room.players)).toEqual([m56.id]);
     expect(divReset.backup.playerCount).toBe(2);
+  });
+
+  it('supports Host starting a 30m timer with 0 players, stamps per-player start time on join, handles pause/resume & +5m bonus, enforces expiry, and exposes all Host links on Lobby', async () => {
+    const store = new RoomStore(null);
+    const t0 = Date.parse('2026-12-04T09:00:00.000Z');
+
+    store.createRoom('TIMER-30', 'Online Timed Heat', {
+      waitForHostStart: true,
+    });
+    store.configureRoomTimer(
+      'TIMER-30',
+      {
+        timerDurationMinutes: 30,
+        timerMode: 'per_player',
+        startMatchNow: true,
+      },
+      t0
+    );
+
+    const tJoinA = t0 + 2 * 60_000;
+    const { room: roomA, player: pA } = store.joinPlayer(
+      {
+        roomCode: 'TIMER-30',
+        name: 'OnlineAlice',
+        avatar: '🤖',
+        category: 'grade12',
+      },
+      tJoinA
+    );
+    expect(pA.timerStartedAt).toBe(new Date(tJoinA).toISOString());
+    expect(
+      formatCountdownMs(computePlayerTimerState(roomA, pA, tJoinA).remainingMs!)
+    ).toBe('30:00');
+
+    // Pause for 5m -> Resume -> 0ms lost
+    const tPause = tJoinA + 10 * 60_000;
+    store.setRoomTimerPaused('TIMER-30', true, tPause);
+    const resumed = store.setRoomTimerPaused(
+      'TIMER-30',
+      false,
+      tPause + 5 * 60_000
+    );
+    expect(
+      computePlayerTimerState(
+        resumed,
+        resumed.players[pA.id],
+        tPause + 5 * 60_000
+      ).remainingMs
+    ).toBe(20 * 60_000);
+
+    // Expired past buzzer-beater grace -> throws
+    const tLate = tPause + 30 * 60_000;
+    expect(() =>
+      store.recordLevelAttempt(
+        {
+          roomCode: 'TIMER-30',
+          playerId: pA.id,
+          levelNumber: 1,
+          passed: true,
+          optimal: true,
+          blocksUsed: 3,
+          durationMs: 8_000,
+          hintsUsed: 0,
+          code: 'moveForward();',
+        },
+        tLate
+      )
+    ).toThrow(/time is finished/i);
+
+    // +5m bonus revives expired player to 5:00
+    const revived = store.addBonusTime(
+      'TIMER-30',
+      { addSeconds: 300, playerId: pA.id },
+      tLate
+    );
+    expect(
+      computePlayerTimerState(revived, revived.players[pA.id], tLate)
+        .remainingMs
+    ).toBe(5 * 60_000);
+
+    // Multi-link Lobby visibility + auto grade matching
+    store.createDivisionRoomsPack({
+      eventPrefix: 'Online Cup',
+      codePrefix: 'ONCUP',
+      waitForHostStart: true,
+    });
+    store.ensureRehearsalRoom();
+    const publicCodes = store
+      .listRooms()
+      .filter((r) => !r.isRehearsal)
+      .map((r) => r.roomCode);
+    expect(publicCodes).toContain('ONCUP-G12');
+    expect(publicCodes).toContain('ONCUP-G34');
+    expect(publicCodes).toContain('ONCUP-G56');
+    expect(publicCodes).not.toContain('TEST-RUN');
+    expect(
+      inferSuggestedCategoryFromRoom('ONCUP-G12', 'Online Cup', 'grade12')
+    ).toBe('grade12');
+    expect(
+      inferSuggestedCategoryFromRoom('GRADE1-2LEVEL', 'Classroom', null)
+    ).toBe('grade12');
+
+    // Verify online Express app REST timer endpoint
+    const http = await import('node:http');
+    const { app } = createArenaApp({ persistPath: null, adminPin: '2026' });
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, resolve));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const loginRes = await fetch(`http://127.0.0.1:${port}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '2026' }),
+      });
+      const { token } = (await loginRes.json()) as { token: string };
+      const timerRes = await fetch(
+        `http://127.0.0.1:${port}/api/admin/rooms/STEAM-101/timer`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            timerDurationMinutes: 30,
+            timerMode: 'per_player',
+            startMatchNow: true,
+          }),
+        }
+      );
+      expect(timerRes.status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

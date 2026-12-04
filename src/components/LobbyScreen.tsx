@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Clock,
   Cpu,
   Eye,
   Link2,
@@ -8,26 +9,43 @@ import {
   MonitorCheck,
   Radio,
   Sparkles,
+  Star,
   Trophy,
   Users,
   Wifi,
 } from 'lucide-react';
 import { CATEGORY_LIST, CATEGORY_MAP } from '../shared/levels';
 import { pickPreferredPublicOrigin } from '../shared/publicUrl';
-import { GradeCategory } from '../shared/types';
+import { GradeCategory, RoomSummaryItem } from '../shared/types';
 
 const AVATARS = ['🤖', '🚀', '⚡', '🦊', '🦁', '🛸', '🧠', '⚙️', '🌟', '🦖'];
 
+export function inferSuggestedCategoryFromRoom(
+  roomCode: string,
+  roomName?: string | null,
+  lockedCategory?: GradeCategory | null
+): GradeCategory | null {
+  if (lockedCategory) return lockedCategory;
+  const combined = `${roomCode} ${roomName || ''}`.toUpperCase();
+  if (/G12|1-2|1–2|GRADE\s*1/.test(combined)) return 'grade12';
+  if (/G34|3-4|3–4|GRADE\s*3/.test(combined)) return 'grade34';
+  if (/G56|5-6|5–6|GRADE\s*5/.test(combined)) return 'grade56';
+  return null;
+}
+
 interface LobbyScreenProps {
+  availableRooms?: RoomSummaryItem[];
   targetRoomCode: string;
   targetRoomName: string;
   joinedViaInviteLink: boolean;
   lockedCategory: GradeCategory | null;
   waitForHostStart: boolean;
   hostMatchStarted: boolean;
+  timerDurationMinutes?: number | null;
   lanUrls: string[];
   joining: boolean;
   error: string | null;
+  onSelectRoom?: (roomCode: string) => void;
   onJoin: (params: {
     name: string;
     avatar: string;
@@ -40,15 +58,18 @@ interface LobbyScreenProps {
 }
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
+  availableRooms = [],
   targetRoomCode,
   targetRoomName,
   joinedViaInviteLink,
   lockedCategory,
   waitForHostStart,
   hostMatchStarted,
+  timerDurationMinutes,
   lanUrls,
   joining,
   error,
+  onSelectRoom,
   onJoin,
   onWatchLeaderboard,
   onOpenHostModal,
@@ -57,17 +78,67 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [name, setName] = useState('');
   const [avatar, setAvatar] = useState('🤖');
   const [category, setCategory] = useState<GradeCategory>(
-    lockedCategory ?? 'grade34'
+    () =>
+      inferSuggestedCategoryFromRoom(
+        targetRoomCode,
+        targetRoomName,
+        lockedCategory
+      ) ?? 'grade34'
   );
 
   useEffect(() => {
-    if (lockedCategory) {
-      setCategory(lockedCategory);
+    const suggested = inferSuggestedCategoryFromRoom(
+      targetRoomCode,
+      targetRoomName,
+      lockedCategory
+    );
+    if (suggested) {
+      setCategory(suggested);
     }
-  }, [lockedCategory]);
+  }, [targetRoomCode, targetRoomName, lockedCategory]);
 
   const effectiveCategory = lockedCategory ?? category;
   const entersWaitingLounge = waitForHostStart && !hostMatchStarted;
+
+  const displayedRooms: RoomSummaryItem[] =
+    availableRooms.length > 0
+      ? availableRooms.some((r) => r.roomCode === targetRoomCode)
+        ? availableRooms
+        : [
+            {
+              roomCode: targetRoomCode,
+              roomName: targetRoomName,
+              playerCount: 0,
+              onlineCount: 0,
+              needingHelpCount: 0,
+              heatNumber: 1,
+              lockedCategory,
+              createdAt: new Date().toISOString(),
+              isActiveDefault: false,
+              isRehearsal: false,
+              waitForHostStart,
+              hostMatchStarted,
+              timerDurationMinutes: timerDurationMinutes ?? null,
+            },
+            ...availableRooms,
+          ]
+      : [
+          {
+            roomCode: targetRoomCode,
+            roomName: targetRoomName,
+            playerCount: 0,
+            onlineCount: 0,
+            needingHelpCount: 0,
+            heatNumber: 1,
+            lockedCategory,
+            createdAt: new Date().toISOString(),
+            isActiveDefault: true,
+            isRehearsal: false,
+            waitForHostStart,
+            hostMatchStarted,
+            timerDurationMinutes: timerDurationMinutes ?? null,
+          },
+        ];
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,29 +197,135 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         </div>
       </section>
 
-      {/* Google Meet-Style Host Session Invite Banner (Replaces manual Room Code box & room chips!) */}
-      <section className="meet-invite-banner">
-        <div className="meet-invite-left">
-          <span className="meet-live-dot" />
-          <div>
+      {/* All Active Host-Created Session Links Selector */}
+      <section
+        className="lobby-links-selector-card"
+        aria-label="Active Host Tournament Links"
+      >
+        <div className="lobby-links-header">
+          <div className="lobby-links-title-wrap">
             <div className="meet-invite-eyebrow">
-              <Link2 size={13} />{' '}
+              <Link2 size={14} />{' '}
               {joinedViaInviteLink
-                ? 'JOINING VIA OFFICIAL HOST INVITE LINK'
-                : 'READY TO JOIN ACTIVE TOURNAMENT SESSION'}
+                ? 'JOINING VIA OFFICIAL HOST INVITE LINK (OR SWITCH LINK BELOW)'
+                : `SELECT YOUR ACTIVE TOURNAMENT / GRADE LINK (${displayedRooms.length} AVAILABLE)`}
             </div>
-            <strong>
-              {targetRoomName}{' '}
-              <span className="meet-code-pill">{targetRoomCode}</span>
-            </strong>
+            <h2>Choose Your Host Session &amp; Grade Link</h2>
+            <p>
+              All active links created on the Host Server appear here
+              automatically—click your matching session or grade level below:
+            </p>
+          </div>
+
+          <div className="meet-invite-right">
+            {Boolean(timerDurationMinutes) && (
+              <span className="meet-timer-pill">
+                <Clock size={13} /> {timerDurationMinutes}-Min Timed Session
+              </span>
+            )}
+            <span className="meet-mode-pill">
+              {entersWaitingLounge
+                ? '🚦 Fair-Start Lounge (Waits for Host Start)'
+                : '⚡ Instant Start Upon Joining'}
+            </span>
           </div>
         </div>
-        <div className="meet-invite-right">
-          <span className="meet-mode-pill">
-            {entersWaitingLounge
-              ? '🚦 Fair-Start Lounge (Waits for Host Start)'
-              : '⚡ Instant Start Upon Joining'}
-          </span>
+
+        <div className="lobby-links-grid">
+          {displayedRooms.map((r) => {
+            const isSelected = r.roomCode === targetRoomCode;
+            const suggestedCat = inferSuggestedCategoryFromRoom(
+              r.roomCode,
+              r.roomName,
+              r.lockedCategory
+            );
+            const accentColor = suggestedCat
+              ? CATEGORY_MAP[suggestedCat].accentColor
+              : '#16a34a';
+            const roomHoldsInLounge =
+              r.waitForHostStart && !r.hostMatchStarted;
+
+            return (
+              <button
+                key={r.roomCode}
+                type="button"
+                className={`lobby-link-card ${isSelected ? 'selected' : ''}`}
+                style={
+                  isSelected
+                    ? {
+                        borderColor: accentColor,
+                        boxShadow: `0 0 0 3px ${accentColor}38, 0 10px 24px rgba(15, 29, 77, 0.14)`,
+                      }
+                    : undefined
+                }
+                onClick={() => {
+                  onSelectRoom?.(r.roomCode);
+                  if (suggestedCat) {
+                    setCategory(suggestedCat);
+                  }
+                }}
+              >
+                <div className="lobby-link-card-top">
+                  {r.lockedCategory ? (
+                    <span
+                      className="grade-badge"
+                      style={{
+                        background: CATEGORY_MAP[r.lockedCategory].accentColor,
+                      }}
+                    >
+                      {CATEGORY_MAP[r.lockedCategory].gradeLabel} Only
+                    </span>
+                  ) : suggestedCat ? (
+                    <span
+                      className="grade-badge"
+                      style={{
+                        background: CATEGORY_MAP[suggestedCat].accentColor,
+                      }}
+                    >
+                      {CATEGORY_MAP[suggestedCat].gradeLabel}
+                    </span>
+                  ) : (
+                    <span className="grade-badge all-grades-badge">
+                      All Grades (1–6)
+                    </span>
+                  )}
+
+                  {isSelected ? (
+                    <span className="lobby-link-selected-chip">
+                      <CheckCircle2 size={13} /> Selected
+                    </span>
+                  ) : r.isActiveDefault ? (
+                    <span className="lobby-link-default-chip">
+                      <Star size={11} fill="currentColor" /> Main Arena
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="lobby-link-card-title">{r.roomName}</div>
+
+                <div className="lobby-link-card-code-row">
+                  <span className="meet-code-pill">{r.roomCode}</span>
+                  <span className="lobby-link-heat">
+                    Heat #{r.heatNumber || 1} · {r.playerCount}{' '}
+                    {r.playerCount === 1 ? 'coder' : 'coders'}
+                  </span>
+                </div>
+
+                <div className="lobby-link-card-meta">
+                  {Boolean(r.timerDurationMinutes) && (
+                    <span className="lobby-link-mini-tag timer">
+                      <Clock size={11} /> {r.timerDurationMinutes}m Timer
+                    </span>
+                  )}
+                  <span className="lobby-link-mini-tag">
+                    {roomHoldsInLounge
+                      ? '🚦 Waiting Lounge'
+                      : '⚡ Instant Start'}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </section>
 
@@ -165,7 +342,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </h2>
               <p>
                 {lockedCategory
-                  ? 'Your division was pre-selected by your Teacher / Host invite link.'
+                  ? `Automatically locked to ${CATEGORY_MAP[lockedCategory].gradeLabel} by link ${targetRoomCode}. Click another link above if you need a different grade!`
                   : 'Each category features 20 custom-designed robotics puzzles, tailored block scaling, and its own fair championship leaderboard.'}
               </p>
             </div>
@@ -189,7 +366,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 <span> · {CATEGORY_MAP[lockedCategory].subtitle}</span>
               </div>
               <span className="locked-div-tag">
-                <Lock size={13} /> Pre-Set by Host Link
+                <Lock size={13} /> Matched to {targetRoomCode}
               </span>
             </div>
           ) : (
@@ -244,12 +421,15 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           )}
         </section>
 
-        {/* Step 2: Clean Coder Name & Avatar Only (Zero Room Code Confusion!) */}
+        {/* Step 2: Clean Coder Name & Avatar Only */}
         <section className="lobby-section lobby-join-panel">
           <div className="section-heading">
             <span className="step-num">2</span>
             <div>
-              <h2>Enter Your Coder / Team Name</h2>
+              <h2>
+                Enter Your Coder / Team Name for{' '}
+                <span className="meet-code-pill">{targetRoomCode}</span>
+              </h2>
               <p>
                 {entersWaitingLounge
                   ? 'Join the live session now — your screen will wait in the Arena Lounge until the Host starts the match!'
@@ -300,8 +480,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 {joining
                   ? 'Joining Session...'
                   : entersWaitingLounge
-                    ? `Join ${CATEGORY_MAP[effectiveCategory].gradeLabel} Lounge (Locks Station)`
-                    : `Join & Start ${CATEGORY_MAP[effectiveCategory].gradeLabel} Now (Locks Station)`}
+                    ? `Join ${targetRoomCode} · ${CATEGORY_MAP[effectiveCategory].gradeLabel} Lounge`
+                    : `Join ${targetRoomCode} · Start ${CATEGORY_MAP[effectiveCategory].gradeLabel} Now`}
               </span>
             </button>
 

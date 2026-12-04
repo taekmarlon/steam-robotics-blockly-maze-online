@@ -7,6 +7,104 @@ import crypto3 from "node:crypto";
 import express from "express";
 import os from "node:os";
 
+// src/shared/matchTimer.ts
+var BUZZER_BEATER_GRACE_MS = 12e3;
+function sanitizeTimerDurationMinutes(value) {
+  if (value === null || value === void 0 || value === "" || value === false) {
+    return null;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.min(240, Math.round(num)));
+}
+function isValidTimerMode(val) {
+  return val === "per_player" || val === "shared_cutoff";
+}
+function hasCompletedAll20(player) {
+  if (typeof player.levelsCompleted === "number") {
+    return player.levelsCompleted >= 20;
+  }
+  if (player.levels) {
+    let solved = 0;
+    for (const rec of Object.values(player.levels)) {
+      if (rec && (rec.status === "passed" || rec.status === "optimal")) {
+        solved += 1;
+      }
+    }
+    return solved >= 20;
+  }
+  return false;
+}
+function computePlayerTimerState(room, player, effectiveNowMs = Date.now()) {
+  const durationMinutes = sanitizeTimerDurationMinutes(
+    room?.timerDurationMinutes
+  );
+  const mode = room?.timerMode === "shared_cutoff" ? "shared_cutoff" : "per_player";
+  const isCompletedAll = player ? hasCompletedAll20(player) : false;
+  if (!durationMinutes || !player) {
+    return {
+      enabled: false,
+      mode,
+      durationMinutes: 0,
+      totalAllowedMs: 0,
+      remainingMs: null,
+      elapsedMs: 0,
+      overtimeMs: 0,
+      isPaused: false,
+      isExpired: false,
+      isCompletedAll,
+      waitingForStart: false
+    };
+  }
+  const bonusSec = (room?.roomBonusSeconds || 0) + (player.timerBonusSeconds || 0);
+  const totalAllowedMs = Math.max(
+    1e3,
+    durationMinutes * 6e4 + bonusSec * 1e3
+  );
+  if (room?.waitForHostStart && !room?.hostMatchStarted) {
+    return {
+      enabled: true,
+      mode,
+      durationMinutes,
+      totalAllowedMs,
+      remainingMs: totalAllowedMs,
+      elapsedMs: 0,
+      overtimeMs: 0,
+      isPaused: false,
+      isExpired: false,
+      isCompletedAll,
+      waitingForStart: true
+    };
+  }
+  const isPaused = Boolean(room?.timerPaused && !isCompletedAll);
+  const pausedAtMs = room?.timerPaused && room?.timerPausedAt ? Date.parse(room.timerPausedAt) : NaN;
+  const completedAtMs = isCompletedAll && player.timerCompletedAt ? Date.parse(player.timerCompletedAt) : NaN;
+  const clockMs = Number.isFinite(completedAtMs) ? completedAtMs : isPaused && Number.isFinite(pausedAtMs) ? pausedAtMs : effectiveNowMs;
+  const anchorIso = mode === "shared_cutoff" ? room?.roomTimerStartedAt || player.timerStartedAt || player.joinedAt || player.lastActiveAt : player.timerStartedAt || player.joinedAt || player.lastActiveAt;
+  const parsedStart = anchorIso ? Date.parse(anchorIso) : NaN;
+  const startMs = Number.isFinite(parsedStart) ? parsedStart : clockMs;
+  const elapsedMs = Math.max(0, clockMs - startMs);
+  const rawDiff = totalAllowedMs - elapsedMs;
+  const remainingMs = Math.max(0, rawDiff);
+  const overtimeMs = rawDiff < 0 ? Math.abs(rawDiff) : 0;
+  const isExpired = !isCompletedAll && remainingMs <= 0;
+  return {
+    enabled: true,
+    mode,
+    durationMinutes,
+    totalAllowedMs,
+    remainingMs,
+    elapsedMs,
+    overtimeMs,
+    isPaused,
+    isExpired,
+    isCompletedAll,
+    waitingForStart: false
+  };
+}
+
 // src/shared/publicUrl.ts
 function isVercelProtectedPreviewHost(hostname) {
   const host = hostname.trim().toLowerCase();
@@ -3159,7 +3257,11 @@ function mergePlayerRecordsMonotonic(base, incoming, preferIncomingCurrentLevel 
     };
     telemetryChanged = true;
   }
-  if (!levelsChanged && !telemetryChanged && nextCurrentLevel === base.currentLevel) {
+  const nextTimerStartedAt = preferIncomingCurrentLevel ? incoming.timerStartedAt !== void 0 ? incoming.timerStartedAt : base.timerStartedAt : base.timerStartedAt;
+  const nextTimerBonusSeconds = preferIncomingCurrentLevel ? incoming.timerBonusSeconds !== void 0 ? incoming.timerBonusSeconds : base.timerBonusSeconds : base.timerBonusSeconds;
+  const nextTimerCompletedAt = preferIncomingCurrentLevel ? incoming.timerCompletedAt !== void 0 ? incoming.timerCompletedAt : base.timerCompletedAt : isLvl20Solved && highestSolved >= 20 ? base.timerCompletedAt ?? incoming.timerCompletedAt ?? null : base.timerCompletedAt;
+  const timerFieldsChanged = nextTimerStartedAt !== base.timerStartedAt || nextTimerBonusSeconds !== base.timerBonusSeconds || nextTimerCompletedAt !== base.timerCompletedAt;
+  if (!levelsChanged && !telemetryChanged && !timerFieldsChanged && nextCurrentLevel === base.currentLevel) {
     return { player: base, levelsChanged: false };
   }
   return {
@@ -3167,6 +3269,9 @@ function mergePlayerRecordsMonotonic(base, incoming, preferIncomingCurrentLevel 
     player: {
       ...base,
       currentLevel: nextCurrentLevel,
+      timerStartedAt: nextTimerStartedAt,
+      timerBonusSeconds: nextTimerBonusSeconds,
+      timerCompletedAt: nextTimerCompletedAt,
       levels: nextLevels,
       telemetry: nextTelemetry
     }
@@ -3188,6 +3293,8 @@ function buildCompactPlayerBackup(player) {
     releasedByTeacher: Boolean(player.releasedByTeacher),
     currentLevel: player.currentLevel,
     joinedAt: player.joinedAt,
+    timerStartedAt: player.timerStartedAt ?? null,
+    timerCompletedAt: player.timerCompletedAt ?? null,
     levels: activeLevels,
     telemetry: player.telemetry
   };
@@ -3399,7 +3506,10 @@ function buildLeaderboardEntries(players) {
       accuracyPercent,
       efficiencyPercent,
       totalTimeMs,
-      lastActiveAt: player.lastActiveAt
+      lastActiveAt: player.lastActiveAt,
+      timerStartedAt: player.timerStartedAt ?? null,
+      timerBonusSeconds: player.timerBonusSeconds ?? 0,
+      timerCompletedAt: player.timerCompletedAt ?? null
     };
   });
   const comparator = (a, b) => {
@@ -3814,6 +3924,14 @@ var RoomStore = class {
             hostMatchStarted: waitForHostStart ? Boolean(data.hostMatchStarted) : true,
             stationLockEnabled: data.stationLockEnabled === void 0 ? true : Boolean(data.stationLockEnabled),
             heatNumber: Math.max(1, Number(data.heatNumber || 1)),
+            timerDurationMinutes: sanitizeTimerDurationMinutes(
+              data.timerDurationMinutes
+            ),
+            timerMode: isValidTimerMode(data.timerMode) ? data.timerMode : "per_player",
+            timerPaused: Boolean(data.timerPaused),
+            timerPausedAt: data.timerPausedAt || null,
+            roomTimerStartedAt: data.roomTimerStartedAt || data.competitionStartedAt || null,
+            roomBonusSeconds: Math.max(0, Number(data.roomBonusSeconds || 0)),
             players: data.players ?? {},
             recentActivity: data.recentActivity ?? []
           });
@@ -3928,6 +4046,14 @@ var RoomStore = class {
             hostMatchStarted,
             stationLockEnabled: data.stationLockEnabled === void 0 ? true : Boolean(data.stationLockEnabled),
             heatNumber: Math.max(1, Number(data.heatNumber || 1)),
+            timerDurationMinutes: sanitizeTimerDurationMinutes(
+              data.timerDurationMinutes
+            ),
+            timerMode: isValidTimerMode(data.timerMode) ? data.timerMode : "per_player",
+            timerPaused: Boolean(data.timerPaused),
+            timerPausedAt: data.timerPausedAt || null,
+            roomTimerStartedAt: data.roomTimerStartedAt || data.competitionStartedAt || null,
+            roomBonusSeconds: Math.max(0, Number(data.roomBonusSeconds || 0)),
             players
           });
         }
@@ -4007,12 +4133,13 @@ var RoomStore = class {
     const isRehearsal = Boolean(options?.isRehearsal) || roomCode === REHEARSAL_ROOM_CODE;
     const waitForHostStart = Boolean(options?.waitForHostStart);
     const lockedCategory = options?.lockedCategory && isValidCategory(options.lockedCategory) ? options.lockedCategory : null;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const room = {
       roomCode,
       roomName: (roomNameInput?.trim() || `STEAM Arena ${roomCode}`).slice(0, 60),
-      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      createdAt: nowIso,
       competitionStatus: "active",
-      competitionStartedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      competitionStartedAt: nowIso,
       lockedCategory,
       isActiveDefault: false,
       isRehearsal,
@@ -4020,6 +4147,14 @@ var RoomStore = class {
       hostMatchStarted: !waitForHostStart,
       stationLockEnabled: true,
       heatNumber: 1,
+      timerDurationMinutes: sanitizeTimerDurationMinutes(
+        options?.timerDurationMinutes
+      ),
+      timerMode: isValidTimerMode(options?.timerMode) ? options.timerMode : "per_player",
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: !waitForHostStart ? nowIso : null,
+      roomBonusSeconds: 0,
       players: {},
       recentActivity: []
     };
@@ -4051,7 +4186,9 @@ var RoomStore = class {
       return this.createRoom(candidate, `${cleanTitle} (${spec.label})`, {
         setActiveDefault: false,
         waitForHostStart: Boolean(params?.waitForHostStart),
-        lockedCategory: spec.cat
+        lockedCategory: spec.cat,
+        timerDurationMinutes: params?.timerDurationMinutes,
+        timerMode: params?.timerMode
       });
     });
   }
@@ -4076,7 +4213,13 @@ var RoomStore = class {
         isActiveDefault: r.isActiveDefault,
         isRehearsal: r.isRehearsal,
         waitForHostStart: r.waitForHostStart,
-        hostMatchStarted: r.hostMatchStarted
+        hostMatchStarted: r.hostMatchStarted,
+        timerDurationMinutes: r.timerDurationMinutes,
+        timerMode: r.timerMode,
+        timerPaused: r.timerPaused,
+        timerPausedAt: r.timerPausedAt,
+        roomTimerStartedAt: r.roomTimerStartedAt,
+        roomBonusSeconds: r.roomBonusSeconds
       };
     });
   }
@@ -4199,6 +4342,9 @@ var RoomStore = class {
       currentLevel: clampedLvl,
       joinedAt: typeof backup.joinedAt === "string" ? backup.joinedAt : now,
       lastActiveAt: now,
+      timerStartedAt: typeof backup.timerStartedAt === "string" ? backup.timerStartedAt : !room.waitForHostStart || room.hostMatchStarted ? typeof backup.joinedAt === "string" ? backup.joinedAt : now : null,
+      timerBonusSeconds: 0,
+      timerCompletedAt: typeof backup.timerCompletedAt === "string" ? backup.timerCompletedAt : null,
       levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(clampedLvl)
     };
@@ -4233,7 +4379,7 @@ var RoomStore = class {
       }
     }
   }
-  joinPlayer(params) {
+  joinPlayer(params, nowMsOverride) {
     const normalizedCode = normalizeRoomCode(params.roomCode);
     if (params.requireExistingRoom && !this.rooms.has(normalizedCode)) {
       throw new Error(
@@ -4264,12 +4410,16 @@ var RoomStore = class {
       throw new Error("Player name is required");
     }
     const avatar = (params.avatar || "\u{1F916}").slice(0, 8);
-    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const nowMs = nowMsOverride ?? Date.now();
+    const now = new Date(nowMs).toISOString();
+    const isMatchLive = !room.waitForHostStart || room.hostMatchStarted;
+    const effectiveStartAnchor = room.timerPaused && room.timerPausedAt ? room.timerPausedAt : now;
     if (params.playerId && room.players[params.playerId]) {
       const existing = room.players[params.playerId];
       const effectiveCategory = room.lockedCategory ? room.lockedCategory : room.stationLockEnabled && !params.allowCategorySwitch ? existing.category : enforcedCategory;
       const categoryChanged = existing.category !== effectiveCategory;
       const nextLevel = categoryChanged ? 1 : existing.currentLevel;
+      const preservedTimerStartedAt = categoryChanged ? isMatchLive ? effectiveStartAnchor : null : existing.timerStartedAt ?? (isMatchLive ? effectiveStartAnchor : null);
       const updated = {
         ...existing,
         name: room.stationLockEnabled && !params.allowCategorySwitch ? existing.name : cleanName,
@@ -4278,12 +4428,16 @@ var RoomStore = class {
         releasedByTeacher: false,
         connected: true,
         lastActiveAt: now,
+        timerStartedAt: preservedTimerStartedAt,
+        timerBonusSeconds: categoryChanged ? 0 : existing.timerBonusSeconds ?? 0,
+        timerCompletedAt: categoryChanged ? null : existing.timerCompletedAt ?? null,
         levels: categoryChanged ? createInitialLevelsMap(effectiveCategory) : existing.levels,
         currentLevel: nextLevel,
         telemetry: categoryChanged ? createInitialTelemetry(1) : { ...existing.telemetry, updatedAt: now }
       };
       const nextRoom2 = {
         ...room,
+        roomTimerStartedAt: isMatchLive && !room.roomTimerStartedAt ? effectiveStartAnchor : room.roomTimerStartedAt,
         players: { ...room.players, [updated.id]: updated }
       };
       this.rooms.set(room.roomCode, nextRoom2);
@@ -4303,6 +4457,9 @@ var RoomStore = class {
       currentLevel: 1,
       joinedAt: now,
       lastActiveAt: now,
+      timerStartedAt: isMatchLive ? effectiveStartAnchor : null,
+      timerBonusSeconds: 0,
+      timerCompletedAt: null,
       levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(1)
     };
@@ -4318,6 +4475,7 @@ var RoomStore = class {
     };
     const nextRoom = {
       ...room,
+      roomTimerStartedAt: isMatchLive && !room.roomTimerStartedAt ? effectiveStartAnchor : room.roomTimerStartedAt,
       players: { ...room.players, [player.id]: player },
       recentActivity: [event, ...room.recentActivity].slice(
         0,
@@ -4423,11 +4581,18 @@ var RoomStore = class {
       players: { ...room.players, [playerId]: updated }
     });
   }
-  recordLevelAttempt(params) {
+  recordLevelAttempt(params, nowMsOverride) {
     const room = this.rooms.get(normalizeRoomCode(params.roomCode));
     if (!room) throw new Error("Room not found");
     const player = room.players[params.playerId];
     if (!player) throw new Error("Player not found in room");
+    const nowMs = nowMsOverride ?? Date.now();
+    if (!player.isBot) {
+      const timerState = computePlayerTimerState(room, player, nowMs);
+      if (timerState.enabled && timerState.isExpired && timerState.overtimeMs > BUZZER_BEATER_GRACE_MS) {
+        throw new Error("Your match time is finished!");
+      }
+    }
     const levelNum = Math.max(1, Math.min(20, Math.floor(params.levelNumber)));
     const levelDef = getLevel(player.category, levelNum);
     const prev = player.levels[levelNum] ?? {
@@ -4443,7 +4608,7 @@ var RoomStore = class {
       completedAt: null,
       concept: levelDef.concept
     };
-    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const now = new Date(nowMs).toISOString();
     const nextAttempts = prev.attempts + 1;
     const totalHints = Math.max(prev.hintsUsed, Math.max(0, params.hintsUsed));
     const safeDuration = Math.max(500, Math.min(36e5, params.durationMs));
@@ -4481,6 +4646,7 @@ var RoomStore = class {
       ...player,
       currentLevel: params.passed && levelNum < 20 ? Math.max(player.currentLevel, levelNum + 1) : player.currentLevel,
       lastActiveAt: now,
+      timerCompletedAt: completedTotal === 20 ? player.timerCompletedAt ?? now : player.timerCompletedAt ?? null,
       levels: nextLevels,
       telemetry: {
         ...player.telemetry,
@@ -4583,6 +4749,13 @@ var RoomStore = class {
       hostMatchStarted: true,
       stationLockEnabled: true,
       heatNumber: 1,
+      timerDurationMinutes: null,
+      timerMode: "per_player",
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: null,
+      roomBonusSeconds: 0,
+      serverNowMs: Date.now(),
       leaderboard,
       categoryStandings: {
         grade12: leaderboard.filter((e) => e.category === "grade12"),
@@ -4618,6 +4791,13 @@ var RoomStore = class {
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
       lastResetAt: room.lastResetAt ?? null,
+      timerDurationMinutes: room.timerDurationMinutes,
+      timerMode: room.timerMode,
+      timerPaused: room.timerPaused,
+      timerPausedAt: room.timerPausedAt,
+      roomTimerStartedAt: room.roomTimerStartedAt,
+      roomBonusSeconds: room.roomBonusSeconds,
+      serverNowMs: Date.now(),
       leaderboard,
       categoryStandings: {
         grade12: leaderboard.filter((e) => e.category === "grade12"),
@@ -4710,6 +4890,13 @@ var RoomStore = class {
       stationLockEnabled: params.stationLockEnabled,
       heatNumber: params.heatNumber,
       lastResetAt: params.lastResetAt ?? null,
+      timerDurationMinutes: params.timerDurationMinutes ?? null,
+      timerMode: params.timerMode ?? "per_player",
+      timerPaused: Boolean(params.timerPaused),
+      timerPausedAt: params.timerPausedAt ?? null,
+      roomTimerStartedAt: params.roomTimerStartedAt ?? null,
+      roomBonusSeconds: params.roomBonusSeconds ?? 0,
+      serverNowMs: Date.now(),
       lanUrls: params.lanUrls,
       summary: {
         totalPlayers,
@@ -4775,6 +4962,12 @@ var RoomStore = class {
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
       lastResetAt: room.lastResetAt ?? null,
+      timerDurationMinutes: room.timerDurationMinutes,
+      timerMode: room.timerMode,
+      timerPaused: room.timerPaused,
+      timerPausedAt: room.timerPausedAt,
+      roomTimerStartedAt: room.roomTimerStartedAt,
+      roomBonusSeconds: room.roomBonusSeconds,
       playerList: Object.values(room.players),
       liveEvents: room.recentActivity.map((ev) => ({
         ...ev,
@@ -4819,7 +5012,7 @@ var RoomStore = class {
     this.saveToDisk(room.roomCode);
     return nextRoom;
   }
-  setWaitHostStartConfig(roomCodeInput, params) {
+  setWaitHostStartConfig(roomCodeInput, params, nowMsOverride) {
     const room = this.getOrCreateRoom(roomCodeInput);
     const nextWait = params.waitForHostStart !== void 0 ? Boolean(params.waitForHostStart) : room.waitForHostStart;
     let nextStarted = room.hostMatchStarted;
@@ -4830,9 +5023,20 @@ var RoomStore = class {
     } else if (!room.waitForHostStart && nextWait) {
       nextStarted = false;
     }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const nowMs = nowMsOverride ?? Date.now();
+    const now = new Date(nowMs).toISOString();
     const events = [...room.recentActivity];
+    const nextPlayers = { ...room.players };
     if (!room.hostMatchStarted && nextStarted) {
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        if (!p.releasedByTeacher && !p.timerStartedAt) {
+          nextPlayers[pid] = {
+            ...p,
+            timerStartedAt: now,
+            timerBonusSeconds: p.timerBonusSeconds ?? 0
+          };
+        }
+      }
       events.unshift({
         id: `ev_${crypto2.randomBytes(5).toString("hex")}`,
         timestamp: now,
@@ -4841,15 +5045,235 @@ var RoomStore = class {
         avatar: "\u{1F6A6}",
         category: "grade34",
         type: "joined",
-        message: "Host started the match \u2014 All stations GO!"
+        message: room.timerDurationMinutes ? `Host started the match (${room.timerDurationMinutes}m timer live) \u2014 All stations GO!` : "Host started the match \u2014 All stations GO!"
       });
+    } else if (room.hostMatchStarted && !nextStarted) {
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        const solvedAny = Object.values(p.levels).some(
+          (l) => l.status === "passed" || l.status === "optimal"
+        );
+        if (!p.releasedByTeacher && !solvedAny) {
+          nextPlayers[pid] = { ...p, timerStartedAt: null };
+        }
+      }
     }
     const nextRoom = {
       ...room,
       waitForHostStart: nextWait,
       hostMatchStarted: nextStarted,
       competitionStartedAt: !room.hostMatchStarted && nextStarted ? now : room.competitionStartedAt,
+      roomTimerStartedAt: !room.hostMatchStarted && nextStarted ? now : !nextStarted ? null : room.roomTimerStartedAt || now,
+      timerPaused: !nextStarted ? false : room.timerPaused,
+      timerPausedAt: !nextStarted ? null : room.timerPausedAt,
+      players: nextPlayers,
       recentActivity: events.slice(0, MAX_ACTIVITY_ITEMS)
+    };
+    this.rooms.set(room.roomCode, nextRoom);
+    this.saveToDisk(room.roomCode);
+    return nextRoom;
+  }
+  configureRoomTimer(roomCodeInput, params, nowMsOverride) {
+    const room = this.getOrCreateRoom(roomCodeInput);
+    const nowMs = nowMsOverride ?? Date.now();
+    const now = new Date(nowMs).toISOString();
+    const nextDuration = params.timerDurationMinutes !== void 0 ? sanitizeTimerDurationMinutes(params.timerDurationMinutes) : room.timerDurationMinutes;
+    const nextMode = isValidTimerMode(params.timerMode) ? params.timerMode : room.timerMode || "per_player";
+    let nextWait = room.waitForHostStart;
+    let nextStarted = room.hostMatchStarted;
+    let nextRoomTimerStartedAt = room.roomTimerStartedAt;
+    let nextPaused = room.timerPaused;
+    let nextPausedAt = room.timerPausedAt;
+    let nextRoomBonus = room.roomBonusSeconds;
+    if (params.holdBeforeStart) {
+      nextWait = true;
+      nextStarted = false;
+      nextRoomTimerStartedAt = null;
+      nextPaused = false;
+      nextPausedAt = null;
+      nextRoomBonus = 0;
+    } else if (params.startMatchNow) {
+      nextStarted = true;
+      nextPaused = false;
+      nextPausedAt = null;
+      nextRoomBonus = 0;
+      nextRoomTimerStartedAt = now;
+    } else if (nextStarted && nextDuration && !nextRoomTimerStartedAt) {
+      nextRoomTimerStartedAt = now;
+    }
+    if (!nextDuration) {
+      nextPaused = false;
+      nextPausedAt = null;
+      nextRoomBonus = 0;
+    }
+    const nextPlayers = { ...room.players };
+    if (nextDuration && nextStarted) {
+      const anchor = nextPaused && nextPausedAt ? nextPausedAt : now;
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        if (!p.releasedByTeacher && !p.timerStartedAt) {
+          nextPlayers[pid] = {
+            ...p,
+            timerStartedAt: anchor,
+            timerBonusSeconds: p.timerBonusSeconds ?? 0
+          };
+        }
+      }
+    } else if (params.holdBeforeStart) {
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        const solvedAny = Object.values(p.levels).some(
+          (l) => l.status === "passed" || l.status === "optimal"
+        );
+        if (!p.releasedByTeacher && !solvedAny) {
+          nextPlayers[pid] = { ...p, timerStartedAt: null };
+        }
+      }
+    }
+    const events = [...room.recentActivity];
+    if (params.startMatchNow && !room.hostMatchStarted) {
+      events.unshift({
+        id: `ev_${crypto2.randomBytes(5).toString("hex")}`,
+        timestamp: now,
+        playerId: "admin",
+        playerName: "Tournament Host",
+        avatar: "\u23F1\uFE0F",
+        category: "grade34",
+        type: "joined",
+        message: nextDuration ? `Host started ${nextDuration}-min timed match (${nextMode === "per_player" ? "Per-Player Start" : "Shared Cutoff"})!` : "Host started the match \u2014 Open for joining!"
+      });
+    } else if (nextDuration !== room.timerDurationMinutes) {
+      events.unshift({
+        id: `ev_${crypto2.randomBytes(5).toString("hex")}`,
+        timestamp: now,
+        playerId: "admin",
+        playerName: "Tournament Host",
+        avatar: "\u23F1\uFE0F",
+        category: "grade34",
+        type: "joined",
+        message: nextDuration ? `Host set match timer to ${nextDuration} min (${nextMode === "per_player" ? "Per-Player Start" : "Shared Cutoff"})` : "Host switched match timer to Unlimited (No Timer)",
+        adminOnly: true
+      });
+    }
+    const nextRoom = {
+      ...room,
+      waitForHostStart: nextWait,
+      hostMatchStarted: nextStarted,
+      competitionStartedAt: params.startMatchNow && !room.hostMatchStarted ? now : room.competitionStartedAt,
+      timerDurationMinutes: nextDuration,
+      timerMode: nextMode,
+      timerPaused: nextPaused,
+      timerPausedAt: nextPausedAt,
+      roomTimerStartedAt: nextRoomTimerStartedAt,
+      roomBonusSeconds: nextRoomBonus,
+      players: nextPlayers,
+      recentActivity: events.slice(0, MAX_ACTIVITY_ITEMS)
+    };
+    this.rooms.set(room.roomCode, nextRoom);
+    this.saveToDisk(room.roomCode);
+    return nextRoom;
+  }
+  setRoomTimerPaused(roomCodeInput, paused, nowMsOverride) {
+    const room = this.getOrCreateRoom(roomCodeInput);
+    if (!room.timerDurationMinutes) return room;
+    const nowMs = nowMsOverride ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    if (paused && !room.timerPaused) {
+      const nextRoom = {
+        ...room,
+        timerPaused: true,
+        timerPausedAt: nowIso
+      };
+      this.rooms.set(room.roomCode, nextRoom);
+      this.saveToDisk(room.roomCode);
+      return nextRoom;
+    }
+    if (!paused && room.timerPaused) {
+      const pausedAtMs = room.timerPausedAt ? Date.parse(room.timerPausedAt) : nowMs;
+      const deltaMs = Math.max(
+        0,
+        nowMs - (Number.isFinite(pausedAtMs) ? pausedAtMs : nowMs)
+      );
+      const shiftIso = (iso) => {
+        if (!iso) return null;
+        const parsed = Date.parse(iso);
+        if (!Number.isFinite(parsed)) return iso;
+        return new Date(parsed + deltaMs).toISOString();
+      };
+      const nextPlayers = {};
+      for (const [pid, p] of Object.entries(room.players)) {
+        if (p.releasedByTeacher || p.timerCompletedAt || !p.timerStartedAt) {
+          nextPlayers[pid] = p;
+        } else {
+          nextPlayers[pid] = {
+            ...p,
+            timerStartedAt: shiftIso(p.timerStartedAt)
+          };
+        }
+      }
+      const nextRoom = {
+        ...room,
+        timerPaused: false,
+        timerPausedAt: null,
+        roomTimerStartedAt: shiftIso(room.roomTimerStartedAt),
+        players: nextPlayers
+      };
+      this.rooms.set(room.roomCode, nextRoom);
+      this.saveToDisk(room.roomCode);
+      return nextRoom;
+    }
+    return room;
+  }
+  addBonusTime(roomCodeInput, params, nowMsOverride) {
+    const room = this.getOrCreateRoom(roomCodeInput);
+    if (!room.timerDurationMinutes) return room;
+    const addSec = Math.max(-3600, Math.min(7200, Math.round(params.addSeconds)));
+    if (addSec === 0) return room;
+    const nowMs = nowMsOverride ?? Date.now();
+    if (params.playerId) {
+      const target = room.players[params.playerId];
+      if (!target) return room;
+      const st = computePlayerTimerState(room, target, nowMs);
+      let nextPlayerBonus = target.timerBonusSeconds ?? 0;
+      if (addSec > 0 && st.enabled && st.isExpired) {
+        const neededMs = st.overtimeMs + addSec * 1e3;
+        nextPlayerBonus += Math.ceil(neededMs / 1e3);
+      } else {
+        nextPlayerBonus = Math.max(0, nextPlayerBonus + addSec);
+      }
+      const nextRoom2 = {
+        ...room,
+        players: {
+          ...room.players,
+          [target.id]: {
+            ...target,
+            timerBonusSeconds: nextPlayerBonus
+          }
+        }
+      };
+      this.rooms.set(room.roomCode, nextRoom2);
+      this.saveToDisk(room.roomCode);
+      return nextRoom2;
+    }
+    const nextRoomBonus = Math.max(0, (room.roomBonusSeconds || 0) + addSec);
+    const tempRoom = { ...room, roomBonusSeconds: nextRoomBonus };
+    const nextPlayers = {};
+    for (const [pid, p] of Object.entries(room.players)) {
+      if (p.releasedByTeacher || p.isBot || addSec <= 0) {
+        nextPlayers[pid] = p;
+        continue;
+      }
+      const stAfterRoomBonus = computePlayerTimerState(tempRoom, p, nowMs);
+      if (stAfterRoomBonus.enabled && (stAfterRoomBonus.remainingMs ?? 0) < addSec * 1e3 && computePlayerTimerState(room, p, nowMs).isExpired) {
+        const deficitMs = addSec * 1e3 - (stAfterRoomBonus.remainingMs ?? 0) + stAfterRoomBonus.overtimeMs;
+        nextPlayers[pid] = {
+          ...p,
+          timerBonusSeconds: (p.timerBonusSeconds ?? 0) + Math.ceil(deficitMs / 1e3)
+        };
+      } else {
+        nextPlayers[pid] = p;
+      }
+    }
+    const nextRoom = {
+      ...tempRoom,
+      players: nextPlayers
     };
     this.rooms.set(room.roomCode, nextRoom);
     this.saveToDisk(room.roomCode);
@@ -4884,6 +5308,10 @@ var RoomStore = class {
       stationLockEnabled: true,
       // If Wait-for-Host-Start is ON, re-arm the waiting lounge for the next heat!
       hostMatchStarted: !room.waitForHostStart,
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: !room.waitForHostStart ? now : null,
+      roomBonusSeconds: 0,
       players: updatedPlayers,
       recentActivity: [event, ...room.recentActivity].slice(
         0,
@@ -5042,6 +5470,14 @@ var RoomStore = class {
       hostMatchStarted: restoredRoom.waitForHostStart ? Boolean(restoredRoom.hostMatchStarted) : true,
       stationLockEnabled: restoredRoom.stationLockEnabled === void 0 ? true : Boolean(restoredRoom.stationLockEnabled),
       heatNumber: Math.max(1, Number(restoredRoom.heatNumber || 1)),
+      timerDurationMinutes: sanitizeTimerDurationMinutes(
+        restoredRoom.timerDurationMinutes
+      ),
+      timerMode: isValidTimerMode(restoredRoom.timerMode) ? restoredRoom.timerMode : "per_player",
+      timerPaused: Boolean(restoredRoom.timerPaused),
+      timerPausedAt: restoredRoom.timerPausedAt || null,
+      roomTimerStartedAt: restoredRoom.roomTimerStartedAt || restoredRoom.competitionStartedAt || null,
+      roomBonusSeconds: Math.max(0, Number(restoredRoom.roomBonusSeconds || 0)),
       players: sanitizedPlayers
     };
     this.rooms.set(code, nextRoom);
@@ -5101,6 +5537,12 @@ var RoomStore = class {
       stationLockEnabled: true,
       heatNumber: 1,
       lastResetAt: now,
+      timerDurationMinutes: existing?.timerDurationMinutes ?? null,
+      timerMode: existing?.timerMode ?? "per_player",
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: !waitForHostStart ? now : null,
+      roomBonusSeconds: 0,
       players: {},
       recentActivity: []
     };
@@ -5457,14 +5899,18 @@ function createArenaApp(options) {
       roomName,
       setActiveDefault,
       waitForHostStart,
-      lockedCategory
+      lockedCategory,
+      timerDurationMinutes,
+      timerMode
     } = req.body ?? {};
     const generatedCode = typeof roomCode === "string" && roomCode.trim() ? roomCode.trim() : `MEET-${crypto3.randomInt(100, 999)}`;
     const validLock = typeof lockedCategory === "string" && isValidCategory(lockedCategory) ? lockedCategory : null;
     const room = store.createRoom(generatedCode, roomName, {
       setActiveDefault: setActiveDefault === void 0 ? true : Boolean(setActiveDefault),
       waitForHostStart: Boolean(waitForHostStart),
-      lockedCategory: validLock
+      lockedCategory: validLock,
+      timerDurationMinutes: sanitizeTimerDurationMinutes(timerDurationMinutes),
+      timerMode: isValidTimerMode(timerMode) ? timerMode : "per_player"
     });
     hooks.onBroadcastRoomSummaries?.();
     res.status(201).json({
@@ -5477,11 +5923,19 @@ function createArenaApp(options) {
   });
   app.post("/api/admin/rooms-pack", requireAdmin, (req, res) => {
     const urls = resolveShareUrls(req, port);
-    const { eventPrefix, codePrefix, waitForHostStart } = req.body ?? {};
+    const {
+      eventPrefix,
+      codePrefix,
+      waitForHostStart,
+      timerDurationMinutes,
+      timerMode
+    } = req.body ?? {};
     const created = store.createDivisionRoomsPack({
       eventPrefix: typeof eventPrefix === "string" ? eventPrefix : void 0,
       codePrefix: typeof codePrefix === "string" ? codePrefix : void 0,
-      waitForHostStart: Boolean(waitForHostStart)
+      waitForHostStart: Boolean(waitForHostStart),
+      timerDurationMinutes: sanitizeTimerDurationMinutes(timerDurationMinutes),
+      timerMode: isValidTimerMode(timerMode) ? timerMode : "per_player"
     });
     hooks.onBroadcastRoomSummaries?.();
     const firstCode = created[0].roomCode;
@@ -5622,9 +6076,9 @@ function createArenaApp(options) {
         snapshot: store.getRoomSnapshot(normalized, urls)
       });
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : "Attempt failed"
-      });
+      const msg = err instanceof Error ? err.message : "Attempt failed";
+      const status = /time is finished/i.test(msg) ? 403 : 400;
+      res.status(status).json({ error: msg });
     }
   });
   const handlePlayerReport = (req, res) => {
@@ -5816,6 +6270,66 @@ function createArenaApp(options) {
       });
     }
   );
+  app.post("/api/admin/rooms/:code/timer", requireAdmin, (req, res) => {
+    const urls = resolveShareUrls(req, port);
+    const code = normalizeRoomCode(String(req.params.code));
+    const {
+      timerDurationMinutes,
+      timerMode,
+      startMatchNow,
+      holdBeforeStart,
+      knownPlayersBackup
+    } = req.body ?? {};
+    if (Array.isArray(knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(knownPlayersBackup, code);
+    }
+    store.configureRoomTimer(code, {
+      timerDurationMinutes: timerDurationMinutes === void 0 ? void 0 : sanitizeTimerDurationMinutes(timerDurationMinutes),
+      timerMode: isValidTimerMode(timerMode) ? timerMode : void 0,
+      startMatchNow: startMatchNow === void 0 ? void 0 : Boolean(startMatchNow),
+      holdBeforeStart: holdBeforeStart === void 0 ? void 0 : Boolean(holdBeforeStart)
+    });
+    hooks.onBroadcastRoom?.(code);
+    res.json({
+      ok: true,
+      rooms: store.listRooms(),
+      monitor: store.getAdminMonitorSnapshot(code, urls),
+      snapshot: store.getRoomSnapshot(code, urls)
+    });
+  });
+  app.post("/api/admin/rooms/:code/timer-pause", requireAdmin, (req, res) => {
+    const urls = resolveShareUrls(req, port);
+    const code = normalizeRoomCode(String(req.params.code));
+    if (Array.isArray(req.body?.knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+    }
+    const paused = Boolean(req.body?.paused);
+    store.setRoomTimerPaused(code, paused);
+    hooks.onBroadcastRoom?.(code);
+    res.json({
+      ok: true,
+      rooms: store.listRooms(),
+      monitor: store.getAdminMonitorSnapshot(code, urls),
+      snapshot: store.getRoomSnapshot(code, urls)
+    });
+  });
+  app.post("/api/admin/rooms/:code/timer-bonus", requireAdmin, (req, res) => {
+    const urls = resolveShareUrls(req, port);
+    const code = normalizeRoomCode(String(req.params.code));
+    if (Array.isArray(req.body?.knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+    }
+    const addSeconds = Number(req.body?.addSeconds || 0);
+    const playerId = typeof req.body?.playerId === "string" && req.body.playerId.trim() ? req.body.playerId.trim() : void 0;
+    store.addBonusTime(code, { addSeconds, playerId });
+    hooks.onBroadcastRoom?.(code);
+    res.json({
+      ok: true,
+      rooms: store.listRooms(),
+      monitor: store.getAdminMonitorSnapshot(code, urls),
+      snapshot: store.getRoomSnapshot(code, urls)
+    });
+  });
   app.post("/api/admin/rehearsal-room", requireAdmin, (req, res) => {
     const urls = resolveShareUrls(req, port);
     const room = store.ensureRehearsalRoom();

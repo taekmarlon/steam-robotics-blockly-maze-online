@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   BookOpenCheck,
+  Clock,
   Code2,
   Download,
   Eye,
@@ -14,7 +15,9 @@ import {
   LockOpen,
   LogOut,
   MonitorCheck,
+  Pause,
   Play,
+  Plus,
   Printer,
   RefreshCw,
   ShieldCheck,
@@ -24,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addAdminBonusTime,
   fetchAdminGuides,
   fetchAdminMonitor,
   fetchRooms,
@@ -31,6 +35,7 @@ import {
   loginAdmin,
   releaseAllStationsNextHeat,
   releaseSinglePlayerStation,
+  setAdminRoomTimerPaused,
   setAdminStationLock,
   setHostStartGate,
 } from '../network/multiplayerClient';
@@ -40,6 +45,10 @@ import {
   CONCEPT_LABELS,
   getLevelsForCategory,
 } from '../shared/levels';
+import {
+  computePlayerTimerState,
+  formatCountdownMs,
+} from '../shared/matchTimer';
 import {
   AdminLevelGuide,
   AdminMonitorSnapshot,
@@ -142,6 +151,8 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
   const [monitorData, setMonitorData] = useState<AdminMonitorSnapshot | null>(
     liveMonitor
   );
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [guideCategory, setGuideCategory] = useState<GradeCategory>('grade34');
   const [guides, setGuides] = useState<AdminLevelGuide[]>([]);
   const [loadingGuides, setLoadingGuides] = useState(false);
@@ -153,12 +164,23 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
   const [releasingAll, setReleasingAll] = useState(false);
   const [releaseError, setReleaseError] = useState<string | null>(null);
 
-  // Sync live WebSocket monitor snapshots
+  // Sync live WebSocket / cloud poll monitor snapshots + authoritative server clock offset
   useEffect(() => {
     if (liveMonitor) {
       setMonitorData(liveMonitor);
+      if (typeof liveMonitor.serverNowMs === 'number') {
+        setClockOffsetMs(liveMonitor.serverNowMs - Date.now());
+      }
     }
   }, [liveMonitor]);
+
+  // Smooth 1s tick for real-time countdowns in Admin Monitor table
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Initial HTTP fetch when adminToken unlocks
   useEffect(() => {
@@ -166,7 +188,12 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
     let cancelled = false;
     fetchAdminMonitor(roomCode, adminToken)
       .then((snap) => {
-        if (!cancelled) setMonitorData(snap);
+        if (!cancelled) {
+          setMonitorData(snap);
+          if (typeof snap.serverNowMs === 'number') {
+            setClockOffsetMs(snap.serverNowMs - Date.now());
+          }
+        }
       })
       .catch(() => {
         if (!cancelled) onAdminLogout();
@@ -477,6 +504,24 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                 <span className="heat-badge">
                   HEAT #{monitorData.heatNumber || 1}
                 </span>
+                {Boolean(monitorData.timerDurationMinutes) && (
+                  <span
+                    className={`timer-status-chip ${
+                      monitorData.timerPaused
+                        ? 'paused'
+                        : monitorData.hostMatchStarted
+                          ? 'live'
+                          : 'armed'
+                    }`}
+                  >
+                    <Clock size={12} />{' '}
+                    {monitorData.timerPaused
+                      ? `${monitorData.timerDurationMinutes}m PAUSED`
+                      : monitorData.hostMatchStarted
+                        ? `${monitorData.timerDurationMinutes}m Timer LIVE`
+                        : `${monitorData.timerDurationMinutes}m Armed`}
+                  </span>
+                )}
                 <div>
                   <strong>
                     {monitorData.roomName} ({monitorData.roomCode}) · Station
@@ -485,7 +530,7 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                   <p>
                     {monitorData.waitForHostStart &&
                     !monitorData.hostMatchStarted
-                      ? `🚦 WAITING LOUNGE ACTIVE — ${allPlayers.length} coders are holding until you click Start Match!`
+                      ? `🚦 WAITING LOUNGE ACTIVE — ${allPlayers.length} coders holding until you click Start Match (late joiners after Start auto-begin)!`
                       : monitorData.stationLockEnabled
                         ? 'Stations are LOCKED into their match & division (students need PIN 2026 to exit).'
                         : 'Stations are UNLOCKED — students can freely switch players right now.'}
@@ -519,6 +564,61 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                         Start Match Now ({allPlayers.length} Ready)
                       </span>
                     </button>
+                  )}
+
+                {Boolean(monitorData.timerDurationMinutes) &&
+                  monitorData.hostMatchStarted &&
+                  adminToken && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={async () => {
+                          const res = await setAdminRoomTimerPaused(
+                            roomCode,
+                            !monitorData.timerPaused,
+                            adminToken
+                          );
+                          setMonitorData(res.monitor);
+                          onSyncState({
+                            rooms: res.rooms,
+                            monitor: res.monitor,
+                            snapshot: res.snapshot,
+                          });
+                        }}
+                      >
+                        {monitorData.timerPaused ? (
+                          <>
+                            <Play size={14} /> Resume Timers
+                          </>
+                        ) : (
+                          <>
+                            <Pause size={14} /> Pause Timers
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        title="Add +5 minutes bonus time to all stations in this room"
+                        onClick={async () => {
+                          const res = await addAdminBonusTime(
+                            roomCode,
+                            { addSeconds: 300 },
+                            adminToken
+                          );
+                          setMonitorData(res.monitor);
+                          onSyncState({
+                            rooms: res.rooms,
+                            monitor: res.monitor,
+                            snapshot: res.snapshot,
+                          });
+                        }}
+                      >
+                        <Plus size={14} /> +5m All
+                      </button>
+                    </>
                   )}
                 <button
                   type="button"
@@ -744,6 +844,7 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                         <th>Coder</th>
                         <th>Active Mission</th>
                         <th>Live Status</th>
+                        <th>Match Timer</th>
                         <th>Live Blocks</th>
                         <th>Runs / Hints</th>
                         <th>20-Level Heatmap</th>
@@ -761,6 +862,14 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                           inspected &&
                           `${inspected.entry.roomCode}:${inspected.entry.playerId}` ===
                             rowKey;
+                        const roomTimerCfg = isMultiRoom
+                          ? rooms.find((r) => r.roomCode === item.entry.roomCode)
+                          : monitorData;
+                        const pTimer = computePlayerTimerState(
+                          roomTimerCfg,
+                          item.entry,
+                          nowTickMs + clockOffsetMs
+                        );
 
                         return (
                           <tr
@@ -822,6 +931,45 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                               )}
                             </td>
                             <td>
+                              {item.entry.releasedByTeacher ? (
+                                <span className="timer-table-pill muted">
+                                  Released
+                                </span>
+                              ) : item.entry.isBot || !pTimer.enabled ? (
+                                <span className="timer-table-pill muted">
+                                  Unlimited
+                                </span>
+                              ) : pTimer.isCompletedAll ? (
+                                <span className="timer-table-pill done">
+                                  🏆 20/20 Done
+                                </span>
+                              ) : pTimer.waitingForStart ? (
+                                <span className="timer-table-pill armed">
+                                  ⏳ {pTimer.durationMinutes}:00
+                                </span>
+                              ) : pTimer.isExpired ? (
+                                <span className="timer-table-pill expired">
+                                  ⏰ TIME UP
+                                </span>
+                              ) : pTimer.isPaused ? (
+                                <span className="timer-table-pill paused">
+                                  ⏸ {formatCountdownMs(pTimer.remainingMs ?? 0)}
+                                </span>
+                              ) : (
+                                <span
+                                  className={`timer-table-pill ${
+                                    (pTimer.remainingMs ?? 0) <= 60_000
+                                      ? 'urgent'
+                                      : (pTimer.remainingMs ?? 0) <= 5 * 60_000
+                                        ? 'warn'
+                                        : 'live'
+                                  }`}
+                                >
+                                  ⏱ {formatCountdownMs(pTimer.remainingMs ?? 0)}
+                                </span>
+                              )}
+                            </td>
+                            <td>
                               <strong>{item.telemetry.liveBlockCount}</strong> /{' '}
                               {item.currentLevelIdealBlocks}
                             </td>
@@ -865,6 +1013,50 @@ export const AdminMonitorView: React.FC<AdminMonitorViewProps> = ({
                                 >
                                   <FileBarChart2 size={13} /> Report
                                 </button>
+                                {!item.entry.isBot &&
+                                  !item.entry.releasedByTeacher &&
+                                  pTimer.enabled &&
+                                  !pTimer.isCompletedAll && (
+                                    <button
+                                      type="button"
+                                      className="mini-action-btn"
+                                      title="Grant +5 minutes extra time to this student (revives frozen screen if Time Up)"
+                                      onClick={async () => {
+                                        if (!adminToken) return;
+                                        const res = await addAdminBonusTime(
+                                          item.entry.roomCode,
+                                          {
+                                            addSeconds: 300,
+                                            playerId: item.entry.playerId,
+                                          },
+                                          adminToken
+                                        );
+                                        const roomsRes =
+                                          await fetchRooms(adminToken);
+                                        if (isMultiRoom) {
+                                          const multiMon =
+                                            await fetchAdminMonitor(
+                                              ALL_ROOMS_CODE,
+                                              adminToken
+                                            );
+                                          setMonitorData(multiMon);
+                                          onSyncState({
+                                            rooms: roomsRes.rooms,
+                                            monitor: multiMon,
+                                          });
+                                        } else {
+                                          setMonitorData(res.monitor);
+                                          onSyncState({
+                                            rooms: roomsRes.rooms,
+                                            monitor: res.monitor,
+                                            snapshot: res.snapshot,
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      <Plus size={12} /> +5m
+                                    </button>
+                                  )}
                                 {!item.entry.isBot &&
                                   (!item.entry.releasedByTeacher ? (
                                     <button

@@ -131,6 +131,9 @@ export function buildLeaderboardEntries(
       efficiencyPercent,
       totalTimeMs,
       lastActiveAt: player.lastActiveAt,
+      timerStartedAt: player.timerStartedAt ?? null,
+      timerBonusSeconds: player.timerBonusSeconds ?? 0,
+      timerCompletedAt: player.timerCompletedAt ?? null,
     };
   });
 

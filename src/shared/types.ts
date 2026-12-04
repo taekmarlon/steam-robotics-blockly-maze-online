@@ -1,5 +1,7 @@
 export type GradeCategory = 'grade12' | 'grade34' | 'grade56';
 
+export type MatchTimerMode = 'per_player' | 'shared_cutoff';
+
 export type Direction = 0 | 1 | 2 | 3; // 0: NORTH, 1: EAST, 2: SOUTH, 3: WEST
 
 export const TileType = {
@@ -204,6 +206,9 @@ export interface PlayerRecord {
   currentLevel: number;
   joinedAt: string;
   lastActiveAt: string;
+  timerStartedAt?: string | null;
+  timerBonusSeconds?: number;
+  timerCompletedAt?: string | null;
   levels: Record<number, LevelProgressRecord>;
   telemetry: LiveTelemetry;
 }
@@ -255,6 +260,9 @@ export interface LeaderboardEntry {
   efficiencyPercent: number;
   totalTimeMs: number;
   lastActiveAt: string;
+  timerStartedAt?: string | null;
+  timerBonusSeconds?: number;
+  timerCompletedAt?: string | null;
 }
 
 export interface PlayerStandingReport {
@@ -296,6 +304,12 @@ export interface RoomSummaryItem {
   isRehearsal: boolean;
   waitForHostStart: boolean;
   hostMatchStarted: boolean;
+  timerDurationMinutes?: number | null;
+  timerMode?: MatchTimerMode;
+  timerPaused?: boolean;
+  timerPausedAt?: string | null;
+  roomTimerStartedAt?: string | null;
+  roomBonusSeconds?: number;
 }
 
 export interface RoomSnapshot {
@@ -321,6 +335,13 @@ export interface RoomSnapshot {
   /** Incremented whenever the teacher triggers a Next-Heat release */
   heatNumber: number;
   lastResetAt?: string | null;
+  timerDurationMinutes?: number | null;
+  timerMode?: MatchTimerMode;
+  timerPaused?: boolean;
+  timerPausedAt?: string | null;
+  roomTimerStartedAt?: string | null;
+  roomBonusSeconds?: number;
+  serverNowMs?: number;
   leaderboard: LeaderboardEntry[];
   categoryStandings: Record<GradeCategory, LeaderboardEntry[]>;
   recentActivity: ActivityEvent[];
@@ -355,6 +376,13 @@ export interface AdminMonitorSnapshot {
   stationLockEnabled: boolean;
   heatNumber: number;
   lastResetAt?: string | null;
+  timerDurationMinutes?: number | null;
+  timerMode?: MatchTimerMode;
+  timerPaused?: boolean;
+  timerPausedAt?: string | null;
+  roomTimerStartedAt?: string | null;
+  roomBonusSeconds?: number;
+  serverNowMs?: number;
   lanUrls: string[];
   summary: {
     totalPlayers: number;

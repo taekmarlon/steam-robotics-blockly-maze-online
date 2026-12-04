@@ -57,8 +57,12 @@ export const WaitingLoungeView: React.FC<WaitingLoungeViewProps> = ({
           <strong>
             {snapshot?.roomName || player.roomCode} ({player.roomCode})
           </strong>{' '}
-          · Heat #{snapshot?.heatNumber || 1}. Mission 1 will launch on your
-          screen automatically the moment the Referee starts the match!
+          · Heat #{snapshot?.heatNumber || 1}
+          {snapshot?.timerDurationMinutes
+            ? ` · ⏱ ${snapshot.timerDurationMinutes}-Minute Timed Match (your full timer begins when Host clicks Start!)`
+            : ''}
+          . Mission 1 will launch on your screen automatically the moment the
+          Referee starts the match!
         </p>
 
         {/* Locked Coder Station Card */}

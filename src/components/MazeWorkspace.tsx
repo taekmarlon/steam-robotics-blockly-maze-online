@@ -3,9 +3,12 @@ import {
   AlertTriangle,
   Award,
   Check,
+  Clock,
   Code2,
+  FileBarChart2,
   Lightbulb,
   Lock,
+  Pause,
   Play,
   RotateCcw,
   ShieldCheck,
@@ -20,6 +23,10 @@ import {
   TelemetryPayload,
 } from '../network/multiplayerClient';
 import { CATEGORY_MAP, CONCEPT_LABELS, getLevelsForCategory } from '../shared/levels';
+import {
+  computePlayerTimerState,
+  formatCountdownMs,
+} from '../shared/matchTimer';
 import {
   constrainDirection,
   findTile,
@@ -115,6 +122,48 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
   );
   const [lastPointsDelta, setLastPointsDelta] = useState(0);
   const [lastLevelPoints, setLastLevelPoints] = useState(0);
+
+  // Authoritative server-synced match countdown timer
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (typeof snapshot?.serverNowMs === 'number') {
+      setClockOffsetMs(snapshot.serverNowMs - Date.now());
+      setNowTickMs(Date.now());
+    }
+  }, [snapshot?.serverNowMs]);
+
+  useEffect(() => {
+    if (!snapshot?.timerDurationMinutes) return;
+    const id = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [snapshot?.timerDurationMinutes]);
+
+  const timerState = computePlayerTimerState(
+    snapshot,
+    player,
+    nowTickMs + clockOffsetMs
+  );
+  const isBuzzerBeaterFinishing = timerState.isExpired && isAnimating;
+  const isFullyFrozenExpired = timerState.isExpired && !isAnimating;
+  const isFrozenByPause =
+    timerState.enabled &&
+    timerState.isPaused &&
+    !timerState.isExpired &&
+    !timerState.isCompletedAll;
+  const isWorkspaceLocked =
+    isFullyFrozenExpired || isBuzzerBeaterFinishing || isFrozenByPause;
+
+  useEffect(() => {
+    if (isFullyFrozenExpired) {
+      setStepQueue(null);
+      setModalOutcome(null);
+      editorRef.current?.highlightBlock(null);
+    }
+  }, [isFullyFrozenExpired]);
 
   const clearAnimationTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -249,6 +298,7 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
   const stepDurationMs = Math.max(90, level.stepSpeed * 70);
 
   const handleRun = () => {
+    if (isWorkspaceLocked) return;
     soundEngine.playClick();
     resetRobotState(level);
 
@@ -294,6 +344,7 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
   };
 
   const handleStep = () => {
+    if (isWorkspaceLocked) return;
     soundEngine.playClick();
     if (isAnimating) return;
 
@@ -338,6 +389,7 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
   };
 
   const handleToggleHint = () => {
+    if (isWorkspaceLocked) return;
     soundEngine.playClick();
     if (!showHint) {
       const nextCount = hintsUsedOnLevel + 1;
@@ -383,11 +435,25 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
     localTotalPoints,
     myStanding?.totalPoints ?? 0
   );
+  const solvedLevelsCount = Math.max(
+    Object.values(player.levels).filter(
+      (l) => l.status === 'passed' || l.status === 'optimal'
+    ).length,
+    myStanding?.levelsCompleted ?? 0
+  );
+  const optimalLevelsCount = Math.max(
+    Object.values(player.levels).filter((l) => l.status === 'optimal').length,
+    myStanding?.optimalCount ?? 0
+  );
   const categoryStandings = snapshot?.categoryStandings[player.category] ?? [];
   const overPar = userBlockCount > level.idealUserBlocks;
 
   return (
-    <div className={`workspace-page cat-theme-${player.category}`}>
+    <div
+      className={`workspace-page cat-theme-${player.category} ${
+        isWorkspaceLocked ? 'workspace-frozen-active' : ''
+      }`}
+    >
       {/* 20-Level Progress Strip */}
       <div className="level-strip-bar">
         <div className="level-strip-label">
@@ -412,8 +478,11 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
               <button
                 key={lvl.levelNumber}
                 type="button"
+                disabled={isWorkspaceLocked}
                 className={`lvl-bubble status-${status} ${isCurrent ? 'current' : ''}`}
-                onClick={() => onSelectLevel(lvl.levelNumber)}
+                onClick={() => {
+                  if (!isWorkspaceLocked) onSelectLevel(lvl.levelNumber);
+                }}
                 title={`Level ${lvl.levelNumber}: ${lvl.title} (${status.replace('_', ' ')})`}
               >
                 {status === 'optimal' ? (
@@ -428,24 +497,72 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
           })}
         </div>
 
-        <button
-          type="button"
-          className="live-rank-pill"
-          onClick={onOpenLeaderboard}
-          title="View live multiplayer leaderboard"
-        >
-          <Trophy size={14} />
-          <span>
-            {myStanding
-              ? `Rank #${myStanding.categoryRank}/${categoryStandings.length || 1}`
-              : 'Live Score'}
-          </span>
-          <span className="rank-pts">{displayedTotalPoints} pts</span>
-        </button>
+        <div className="level-strip-right-pills">
+          {timerState.enabled && (
+            <div
+              className={`workspace-timer-pill ${
+                timerState.isCompletedAll
+                  ? 'done'
+                  : timerState.isExpired
+                    ? 'expired'
+                    : timerState.isPaused
+                      ? 'paused'
+                      : (timerState.remainingMs ?? 0) <= 60_000
+                        ? 'urgent'
+                        : (timerState.remainingMs ?? 0) <= 5 * 60_000
+                          ? 'warn'
+                          : 'live'
+              }`}
+              title="Official Server-Synced Match Timer"
+            >
+              {timerState.isPaused ? (
+                <Pause size={14} />
+              ) : (
+                <Clock size={14} />
+              )}
+              <span>
+                {timerState.isCompletedAll
+                  ? '20/20 Clear!'
+                  : timerState.isExpired
+                    ? '00:00 · Time Up'
+                    : timerState.isPaused
+                      ? `${formatCountdownMs(timerState.remainingMs ?? 0)} (Paused)`
+                      : formatCountdownMs(timerState.remainingMs ?? 0)}
+              </span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="live-rank-pill"
+            onClick={onOpenLeaderboard}
+            title="View live multiplayer leaderboard"
+          >
+            <Trophy size={14} />
+            <span>
+              {myStanding
+                ? `Rank #${myStanding.categoryRank}/${categoryStandings.length || 1}`
+                : 'Live Score'}
+            </span>
+            <span className="rank-pts">{displayedTotalPoints} pts</span>
+          </button>
+        </div>
       </div>
 
+      {isBuzzerBeaterFinishing && (
+        <div className="buzzer-beater-banner" role="status">
+          <Clock size={16} />
+          <strong>00:00 — Time&apos;s Up!</strong> Letting your in-progress
+          robot run finish...
+        </div>
+      )}
+
       {/* Main Split Workspace */}
-      <div className="workspace-split">
+      <div
+        className={`workspace-split ${
+          isWorkspaceLocked ? 'workspace-split-locked' : ''
+        }`}
+      >
         <aside className="stage-column">
           <div className="mission-card">
             <div className="mission-card-header">
@@ -556,7 +673,7 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
               type="button"
               className="btn-run"
               onClick={handleRun}
-              disabled={isAnimating}
+              disabled={isAnimating || isWorkspaceLocked}
             >
               <Play size={18} fill="currentColor" />
               <span>{isAnimating ? 'Running...' : 'Run Robot'}</span>
@@ -566,7 +683,7 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
               type="button"
               className="btn-step"
               onClick={handleStep}
-              disabled={isAnimating}
+              disabled={isAnimating || isWorkspaceLocked}
               title="Execute one block at a time to debug"
             >
               <StepForward size={17} />
@@ -576,7 +693,9 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
             <button
               type="button"
               className="btn-reset"
+              disabled={isWorkspaceLocked}
               onClick={() => {
+                if (isWorkspaceLocked) return;
                 soundEngine.playClick();
                 resetRobotState(level);
               }}
@@ -745,6 +864,109 @@ export const MazeWorkspace: React.FC<MazeWorkspaceProps> = ({
             onOpenReport();
           }}
         />
+      )}
+
+      {/* Host-Paused Match Timer Freeze Shield */}
+      {isFrozenByPause && (
+        <div
+          className="time-up-freeze-overlay pause-variant"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Match Timer Paused"
+        >
+          <div className="time-up-card">
+            <div className="time-up-icon-ring paused">
+              <Pause size={36} />
+            </div>
+            <span className="time-up-eyebrow">HOST PAUSED MATCH CLOCK</span>
+            <h2>Match Timer Paused</h2>
+            <p className="time-up-lead">
+              Stand by, <strong>{player.name}</strong>! Your Teacher / Host
+              paused all station clocks. Your remaining time (
+              <strong>{formatCountdownMs(timerState.remainingMs ?? 0)}</strong>)
+              is safely frozen and will resume automatically!
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Automatic Time-Expired Client Window Freeze Overlay */}
+      {isFullyFrozenExpired && (
+        <div
+          className="time-up-freeze-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Your Time Is Finished"
+        >
+          <div className="time-up-card">
+            <div className="time-up-icon-ring">
+              <Clock size={38} />
+            </div>
+            <span className="time-up-eyebrow">
+              OFFICIAL {timerState.durationMinutes}-MINUTE MATCH COMPLETE
+            </span>
+            <h2>Your Time Is Finished!</h2>
+            <p className="time-up-lead">
+              Great robotics engineering,{' '}
+              <strong>
+                {player.avatar} {player.name}
+              </strong>
+              ! Your {timerState.durationMinutes}-minute coding window has ended
+              and all of your earned points are safely locked onto the official
+              leaderboard.
+            </p>
+
+            <div className="time-up-stats-grid">
+              <div className="time-up-stat">
+                <span>Final Score</span>
+                <strong>{displayedTotalPoints} pts</strong>
+              </div>
+              <div className="time-up-stat">
+                <span>Missions Cleared</span>
+                <strong>{solvedLevelsCount} / 20</strong>
+              </div>
+              <div className="time-up-stat">
+                <span>Optimal Stars</span>
+                <strong>{optimalLevelsCount} ★</strong>
+              </div>
+              <div className="time-up-stat">
+                <span>{catMeta.gradeLabel} Rank</span>
+                <strong>
+                  {myStanding
+                    ? `#${myStanding.categoryRank} of ${
+                        categoryStandings.length || 1
+                      }`
+                    : 'Recorded'}
+                </strong>
+              </div>
+            </div>
+
+            <div className="time-up-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={onOpenLeaderboard}
+              >
+                <Trophy size={16} />
+                <span>View Live Leaderboard</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={onOpenReport}
+              >
+                <FileBarChart2 size={16} />
+                <span>View My Standing Report</span>
+              </button>
+            </div>
+
+            <p className="time-up-lock-note">
+              <Lock size={13} /> Coding workspace is now frozen. Please wait for
+              your Teacher / Host to review results or release this station for
+              the next heat.
+            </p>
+          </div>
+        </div>
       )}
     </div>
   );

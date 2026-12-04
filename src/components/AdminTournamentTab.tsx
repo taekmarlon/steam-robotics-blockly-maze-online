@@ -3,11 +3,14 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  Clock,
   Download,
   FlaskConical,
   FolderArchive,
   Layers,
+  Pause,
   Play,
+  Plus,
   PlusCircle,
   RefreshCw,
   RotateCcw,
@@ -18,6 +21,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addAdminBonusTime,
+  configureRoomMatchTimer,
   createDivisionRoomsPack,
   createManualRoomBackup,
   createRoom,
@@ -30,12 +35,15 @@ import {
   restoreAdminBackup,
   safeResetTournamentRoom,
   setActiveDefaultRoom,
+  setAdminRoomTimerPaused,
   setHostStartGate,
 } from '../network/multiplayerClient';
 import { CATEGORY_LIST, CATEGORY_MAP } from '../shared/levels';
+import { TIMER_PRESET_MINUTES } from '../shared/matchTimer';
 import {
   AdminMonitorSnapshot,
   GradeCategory,
+  MatchTimerMode,
   RoomBackupMeta,
   RoomSnapshot,
   RoomSummaryItem,
@@ -79,6 +87,8 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
   >('all');
   const [newSetDefault, setNewSetDefault] = useState(false);
   const [newWaitHostStart, setNewWaitHostStart] = useState(false);
+  const [newTimerMinutes, setNewTimerMinutes] = useState<number>(0);
+  const [customTimerInput, setCustomTimerInput] = useState<string>('30');
 
   // Extra-Security "Release All Stations for Next Heat" Modal state
   const [releaseModalRoom, setReleaseModalRoom] = useState<string | null>(null);
@@ -115,6 +125,8 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
         waitForHostStart: newWaitHostStart,
         lockedCategory:
           newLockedCategory === 'all' ? null : newLockedCategory,
+        timerDurationMinutes: newTimerMinutes > 0 ? newTimerMinutes : null,
+        timerMode: 'per_player',
         adminToken,
       });
       setNewRoomName('');
@@ -144,6 +156,8 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
         eventPrefix: newRoomName.trim() || 'Saturday STEAM Cup',
         codePrefix: newRoomCode.trim() || 'CUP',
         waitForHostStart: newWaitHostStart,
+        timerDurationMinutes: newTimerMinutes > 0 ? newTimerMinutes : null,
+        timerMode: 'per_player',
         adminToken,
       });
       setNewRoomName('');
@@ -287,16 +301,313 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
       <div className="tournament-two-col">
         <section className="report-box">
           <h2>
-            <Play size={17} /> Match Start Gate, Next Heat Release &amp; Safe
+            <Play size={17} /> Match Timer, Start Gate, Next Heat &amp; Safe
             Reset ({roomCode})
           </h2>
           <p className="muted-note" style={{ marginBottom: '12px' }}>
-            Choose whether students start Mission 1 immediately upon joining the
-            link, or wait together in the Arena Lounge until you click{' '}
-            <strong>Start Match</strong>.
+            Select an optional <strong>Match Timer</strong> and start anytime—even
+            with <strong>0 waiting players</strong>! In Per-Player mode, the
+            server automatically stamps each coder&apos;s start time the moment
+            they join and freezes their screen when time finishes.
           </p>
 
-          <div className="gate-toggle-box">
+          {/* Match Timer Selector Card */}
+          <div className="timer-config-box">
+            <div className="timer-config-head">
+              <div className="timer-config-title">
+                <Clock size={16} />
+                <strong>Match Countdown Timer ({roomCode})</strong>
+              </div>
+              <span
+                className={`timer-status-chip ${
+                  monitorData?.timerDurationMinutes
+                    ? monitorData.timerPaused
+                      ? 'paused'
+                      : monitorData.hostMatchStarted
+                        ? 'live'
+                        : 'armed'
+                    : 'off'
+                }`}
+              >
+                {monitorData?.timerDurationMinutes
+                  ? monitorData.timerPaused
+                    ? `⏸ ${monitorData.timerDurationMinutes}m PAUSED`
+                    : monitorData.hostMatchStarted
+                      ? `🟢 ${monitorData.timerDurationMinutes}m LIVE (${
+                          monitorData.timerMode === 'shared_cutoff'
+                            ? 'Shared Cutoff'
+                            : 'Per-Player Start'
+                        })`
+                      : `⏳ ${monitorData.timerDurationMinutes}m ARMED (Waiting for Host Start)`
+                  : '∞ No Timer (Unlimited)'}
+              </span>
+            </div>
+
+            <div className="timer-preset-row">
+              {TIMER_PRESET_MINUTES.map((mins) => {
+                const currentMins = monitorData?.timerDurationMinutes ?? 0;
+                const active =
+                  mins === 0 ? !currentMins : currentMins === mins;
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    disabled={busy}
+                    className={`timer-preset-pill ${active ? 'active' : ''}`}
+                    onClick={async () => {
+                      setBusy(true);
+                      setErrorMsg(null);
+                      try {
+                        if (mins > 0) setCustomTimerInput(String(mins));
+                        const res = await configureRoomMatchTimer(
+                          roomCode,
+                          {
+                            timerDurationMinutes: mins === 0 ? null : mins,
+                            timerMode: monitorData?.timerMode ?? 'per_player',
+                          },
+                          adminToken
+                        );
+                        onSyncState({
+                          rooms: res.rooms,
+                          monitor: res.monitor,
+                          snapshot: res.snapshot,
+                        });
+                        setBannerMsg(
+                          mins === 0
+                            ? `Timer turned OFF for ${roomCode} (Unlimited coding time).`
+                            : `Set ${mins}-minute timer for ${roomCode}!`
+                        );
+                      } catch (err) {
+                        setErrorMsg(
+                          err instanceof Error
+                            ? err.message
+                            : 'Failed to set timer'
+                        );
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    {mins === 0 ? 'No Timer' : `${mins} min`}
+                  </button>
+                );
+              })}
+
+              <div className="timer-custom-inline">
+                <input
+                  type="number"
+                  min={1}
+                  max={240}
+                  aria-label="Custom timer minutes"
+                  value={customTimerInput}
+                  onChange={(e) => setCustomTimerInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  disabled={busy}
+                  onClick={async () => {
+                    const parsed = Math.max(
+                      1,
+                      Math.min(240, Math.round(Number(customTimerInput) || 30))
+                    );
+                    setCustomTimerInput(String(parsed));
+                    setBusy(true);
+                    setErrorMsg(null);
+                    try {
+                      const res = await configureRoomMatchTimer(
+                        roomCode,
+                        {
+                          timerDurationMinutes: parsed,
+                          timerMode: monitorData?.timerMode ?? 'per_player',
+                        },
+                        adminToken
+                      );
+                      onSyncState({
+                        rooms: res.rooms,
+                        monitor: res.monitor,
+                        snapshot: res.snapshot,
+                      });
+                      setBannerMsg(
+                        `Set custom ${parsed}-minute timer for ${roomCode}!`
+                      );
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'Failed to set custom timer'
+                      );
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Set Custom Min
+                </button>
+              </div>
+            </div>
+
+            {Boolean(monitorData?.timerDurationMinutes) && (
+              <>
+                <div className="timer-mode-row">
+                  {(
+                    [
+                      {
+                        id: 'per_player' as MatchTimerMode,
+                        label: '⚡ Per-Player Start (Recommended)',
+                        desc: 'Each student gets full time from the exact moment they join—even after Start Match!',
+                      },
+                      {
+                        id: 'shared_cutoff' as MatchTimerMode,
+                        label: '🏁 Shared Room Cutoff',
+                        desc: 'Everyone in the room shares one synchronized finish clock.',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const currentMode = monitorData?.timerMode ?? 'per_player';
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={busy}
+                        className={`timer-mode-card ${
+                          currentMode === opt.id ? 'active' : ''
+                        }`}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const res = await configureRoomMatchTimer(
+                              roomCode,
+                              { timerMode: opt.id },
+                              adminToken
+                            );
+                            onSyncState({
+                              rooms: res.rooms,
+                              monitor: res.monitor,
+                              snapshot: res.snapshot,
+                            });
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        <strong>{opt.label}</strong>
+                        <span>{opt.desc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="timer-live-controls">
+                  {!monitorData?.hostMatchStarted ? (
+                    <button
+                      type="button"
+                      className="btn-primary btn-go-match"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const res = await configureRoomMatchTimer(
+                            roomCode,
+                            { startMatchNow: true },
+                            adminToken
+                          );
+                          onSyncState({
+                            rooms: res.rooms,
+                            monitor: res.monitor,
+                            snapshot: res.snapshot,
+                          });
+                          setBannerMsg(
+                            `Timed Match Started (${monitorData?.timerDurationMinutes} min)! Open for joining—server will auto-stamp each player's start time.`
+                          );
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <Play size={15} />
+                      <span>
+                        Start Timed Match Now (
+                        {monitorData?.summary.totalPlayers ?? 0} Ready — New
+                        Joiners Auto-Start!)
+                      </span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const nextPaused = !monitorData.timerPaused;
+                            const res = await setAdminRoomTimerPaused(
+                              roomCode,
+                              nextPaused,
+                              adminToken
+                            );
+                            onSyncState({
+                              rooms: res.rooms,
+                              monitor: res.monitor,
+                              snapshot: res.snapshot,
+                            });
+                            setBannerMsg(
+                              nextPaused
+                                ? `Paused all timers in ${roomCode}.`
+                                : `Resumed all timers in ${roomCode}!`
+                            );
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {monitorData.timerPaused ? (
+                          <>
+                            <Play size={14} /> Resume Room Timers
+                          </>
+                        ) : (
+                          <>
+                            <Pause size={14} /> Pause Room Timers
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const res = await addAdminBonusTime(
+                              roomCode,
+                              { addSeconds: 300 },
+                              adminToken
+                            );
+                            onSyncState({
+                              rooms: res.rooms,
+                              monitor: res.monitor,
+                              snapshot: res.snapshot,
+                            });
+                            setBannerMsg(
+                              `Added +5 minutes bonus time to all stations in ${roomCode}!`
+                            );
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        <Plus size={14} /> +5 Min Bonus (Whole Room)
+                      </button>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="gate-toggle-box" style={{ marginTop: '12px' }}>
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -321,8 +632,9 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                 }}
               />
               <span>
-                <strong>Wait for Host Start Signal (Fair-Start Lounge)</strong>{' '}
-                — Hold joined coders in Lounge until you click Start
+                <strong>Hold Early Arrivals in Waiting Lounge Before Start</strong>{' '}
+                — Leave unchecked (or click Start Match anytime, even with 0
+                players) so students launch immediately on join
               </span>
             </label>
 
@@ -347,7 +659,7 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                           snapshot: res.snapshot,
                         });
                         setBannerMsg(
-                          `Match Started! All waiting stations in ${roomCode} launched into Mission 1!`
+                          `Match Started! Open for joining — any student joining ${roomCode} launches immediately!`
                         );
                       } finally {
                         setBusy(false);
@@ -356,8 +668,8 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                   >
                     <Play size={15} />
                     <span>
-                      Start Match Now for All ({monitorData.summary.totalPlayers}{' '}
-                      Ready)
+                      Start Match Now ({monitorData.summary.totalPlayers} Ready
+                      — Open for Late Joiners)
                     </span>
                   </button>
                 ) : (
@@ -510,6 +822,25 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                   ))}
                 </select>
               </div>
+
+              <div className="field-group">
+                <label htmlFor="new-tourney-timer">
+                  Match Timer (Optional)
+                </label>
+                <select
+                  id="new-tourney-timer"
+                  value={newTimerMinutes}
+                  onChange={(e) => setNewTimerMinutes(Number(e.target.value))}
+                >
+                  <option value={0}>No Timer (Unlimited)</option>
+                  <option value={10}>10 Minutes (Per-Player)</option>
+                  <option value={15}>15 Minutes (Per-Player)</option>
+                  <option value={20}>20 Minutes (Per-Player)</option>
+                  <option value={30}>30 Minutes (Per-Player)</option>
+                  <option value={45}>45 Minutes (Per-Player)</option>
+                  <option value={60}>60 Minutes (Per-Player)</option>
+                </select>
+              </div>
             </div>
 
             <label className="checkbox-row">
@@ -622,6 +953,11 @@ export const AdminTournamentTab: React.FC<AdminTournamentTabProps> = ({
                       ? 'Lounge Started'
                       : '🚦 Waiting for Host Start'
                     : 'Immediate Start'}
+                  {r.timerDurationMinutes
+                    ? ` · ⏱ ${r.timerDurationMinutes}m Timer${
+                        r.timerPaused ? ' (Paused)' : ''
+                      }`
+                    : ''}
                 </div>
 
                 <div className="managed-room-actions">

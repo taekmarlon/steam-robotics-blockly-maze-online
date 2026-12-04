@@ -26,6 +26,7 @@ import {
   verifyAdminToken,
 } from './network/multiplayerClient';
 import { CATEGORY_MAP, CONCEPT_LABELS, getLevel } from './shared/levels';
+import { computePlayerTimerState } from './shared/matchTimer';
 import {
   applyLocalAttemptToPlayer,
   buildCompactPlayerBackup,
@@ -299,6 +300,20 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, [adminToken]);
 
+  // Keep available Host links refreshed while a student is on the Join Lobby
+  useEffect(() => {
+    if (player || activeTab !== 'play') return;
+    const id = window.setInterval(() => {
+      void fetchRooms(adminToken)
+        .then((res) => {
+          setExistingRooms(res.rooms);
+          setLanUrls(res.lanUrls);
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [player, activeTab, adminToken]);
+
   const clearLocalPlayerSession = useCallback(() => {
     localStorage.removeItem(STORAGE_KEY);
     setPlayer(null);
@@ -309,6 +324,34 @@ export const App: React.FC = () => {
       .then((res) => setExistingRooms(res.rooms))
       .catch(() => {});
   }, []);
+
+  const syncPlayerTimerFieldsFromSnapshot = useCallback(
+    (snap: RoomSnapshot) => {
+      const curr = playerRef.current;
+      if (!curr || snap.roomCode !== curr.roomCode) return;
+      const myEntry = snap.leaderboard.find((e) => e.playerId === curr.id);
+      if (!myEntry) return;
+      const nextStarted = myEntry.timerStartedAt ?? curr.timerStartedAt ?? null;
+      const nextBonus = myEntry.timerBonusSeconds ?? curr.timerBonusSeconds ?? 0;
+      const nextCompleted =
+        myEntry.timerCompletedAt ?? curr.timerCompletedAt ?? null;
+      if (
+        nextStarted !== (curr.timerStartedAt ?? null) ||
+        nextBonus !== (curr.timerBonusSeconds ?? 0) ||
+        nextCompleted !== (curr.timerCompletedAt ?? null)
+      ) {
+        const updated: PlayerRecord = {
+          ...curr,
+          timerStartedAt: nextStarted,
+          timerBonusSeconds: nextBonus,
+          timerCompletedAt: nextCompleted,
+        };
+        playerRef.current = updated;
+        setPlayer(updated);
+      }
+    },
+    []
+  );
 
   // Maintain live WebSocket connection for public snapshot + admin monitor stream + remote station release
   useEffect(() => {
@@ -321,6 +364,7 @@ export const App: React.FC = () => {
       (nextSnap) => {
         setSnapshot(nextSnap);
         setLanUrls(nextSnap.lanUrls);
+        syncPlayerTimerFieldsFromSnapshot(nextSnap);
       },
       (monitorSnap) => {
         setLiveMonitor(monitorSnap);
@@ -362,6 +406,7 @@ export const App: React.FC = () => {
       .then((snap) => {
         setSnapshot(snap);
         setLanUrls(snap.lanUrls);
+        syncPlayerTimerFieldsFromSnapshot(snap);
       })
       .catch(() => {});
 
@@ -369,7 +414,13 @@ export const App: React.FC = () => {
       client.disconnect();
       socketRef.current = null;
     };
-  }, [roomCode, player?.id, adminToken, clearLocalPlayerSession]);
+  }, [
+    roomCode,
+    player?.id,
+    adminToken,
+    clearLocalPlayerSession,
+    syncPlayerTimerFieldsFromSnapshot,
+  ]);
 
   // Synchronized room-wide logo broadcast stinger whenever a New Heat is released!
   useEffect(() => {
@@ -742,7 +793,13 @@ export const App: React.FC = () => {
           onBackToLeaderboard={() => handleSelectTab('leaderboard')}
           currentPlayerId={player?.id ?? null}
           onJumpToLevel={
-            player && !isHeldInWaitingLounge
+            player &&
+            !isHeldInWaitingLounge &&
+            !computePlayerTimerState(
+              snapshot,
+              player,
+              snapshot?.serverNowMs ?? Date.now()
+            ).isExpired
               ? (lvl) => {
                   handleSelectLevel(lvl);
                   handleSelectTab('play');
@@ -752,9 +809,12 @@ export const App: React.FC = () => {
         />
       ) : !player ? (
         <LobbyScreen
+          availableRooms={publicRooms}
           targetRoomCode={joinableRoomCode}
           targetRoomName={
-            (snapshot && !snapshot.isMultiRoomAggregate
+            (snapshot &&
+            !snapshot.isMultiRoomAggregate &&
+            snapshot.roomCode === joinableRoomCode
               ? snapshot.roomName
               : null) ||
             targetRoomSummary?.roomName ||
@@ -763,17 +823,25 @@ export const App: React.FC = () => {
               : null) ||
             `STEAM Arena ${joinableRoomCode}`
           }
-          joinedViaInviteLink={Boolean(urlEntry.joinRoomCode)}
+          joinedViaInviteLink={Boolean(
+            urlEntry.joinRoomCode && joinableRoomCode === urlEntry.joinRoomCode
+          )}
           lockedCategory={
-            urlEntry.lockedDiv ??
-            (snapshot && !snapshot.isMultiRoomAggregate
+            (joinableRoomCode === urlEntry.joinRoomCode
+              ? urlEntry.lockedDiv
+              : null) ??
+            (snapshot &&
+            !snapshot.isMultiRoomAggregate &&
+            snapshot.roomCode === joinableRoomCode
               ? snapshot.lockedCategory
               : null) ??
             targetRoomSummary?.lockedCategory ??
             null
           }
           waitForHostStart={
-            (snapshot && !snapshot.isMultiRoomAggregate
+            (snapshot &&
+            !snapshot.isMultiRoomAggregate &&
+            snapshot.roomCode === joinableRoomCode
               ? snapshot.waitForHostStart
               : undefined) ??
             targetRoomSummary?.waitForHostStart ??
@@ -782,15 +850,30 @@ export const App: React.FC = () => {
               : false)
           }
           hostMatchStarted={
-            (snapshot && !snapshot.isMultiRoomAggregate
+            (snapshot &&
+            !snapshot.isMultiRoomAggregate &&
+            snapshot.roomCode === joinableRoomCode
               ? snapshot.hostMatchStarted
               : undefined) ??
             targetRoomSummary?.hostMatchStarted ??
             true
           }
+          timerDurationMinutes={
+            (snapshot &&
+            !snapshot.isMultiRoomAggregate &&
+            snapshot.roomCode === joinableRoomCode
+              ? snapshot.timerDurationMinutes
+              : undefined) ??
+            targetRoomSummary?.timerDurationMinutes ??
+            null
+          }
           lanUrls={lanUrls}
           joining={joining}
           error={joinError}
+          onSelectRoom={(nextCode) => {
+            setJoinError(null);
+            setRoomCode(nextCode);
+          }}
           onJoin={handleJoin}
           onWatchLeaderboard={(targetRoom) => {
             if (targetRoom) setRoomCode(targetRoom);

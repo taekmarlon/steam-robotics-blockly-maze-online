@@ -11,6 +11,7 @@ import {
   GradeCategory,
   LeaderboardEntry,
   LivePlayerStatus,
+  MatchTimerMode,
   PlayerRecord,
   PlayerStandingReport,
   RoomBackupMeta,
@@ -135,6 +136,16 @@ function ingestAndStabilizeMonitor(
             prevItem.entry.totalAttempts,
             item.entry.totalAttempts
           ),
+          timerStartedAt:
+            item.entry.timerStartedAt ?? prevItem.entry.timerStartedAt ?? null,
+          timerBonusSeconds: Math.max(
+            item.entry.timerBonusSeconds ?? 0,
+            prevItem.entry.timerBonusSeconds ?? 0
+          ),
+          timerCompletedAt:
+            item.entry.timerCompletedAt ??
+            prevItem.entry.timerCompletedAt ??
+            null,
         },
         telemetry:
           prevItem.telemetry.currentLevel >= item.telemetry.currentLevel
@@ -259,6 +270,12 @@ function ingestAndStabilizeSnapshot(snapshot: RoomSnapshot): RoomSnapshot {
       totalPoints: Math.max(prev.totalPoints, entry.totalPoints),
       totalAttempts: Math.max(prev.totalAttempts, entry.totalAttempts),
       currentLevel: Math.max(prev.currentLevel, entry.currentLevel),
+      timerStartedAt: entry.timerStartedAt ?? prev.timerStartedAt ?? null,
+      timerBonusSeconds: Math.max(
+        entry.timerBonusSeconds ?? 0,
+        prev.timerBonusSeconds ?? 0
+      ),
+      timerCompletedAt: entry.timerCompletedAt ?? prev.timerCompletedAt ?? null,
     };
     knownLeaderboardEntryCache.set(key, upgraded);
     return upgraded;
@@ -342,6 +359,8 @@ export async function createRoom(params: {
   setActiveDefault?: boolean;
   waitForHostStart?: boolean;
   lockedCategory?: GradeCategory | null;
+  timerDurationMinutes?: number | null;
+  timerMode?: MatchTimerMode;
   adminToken: string;
 }): Promise<{
   roomCode: string;
@@ -362,6 +381,8 @@ export async function createRoom(params: {
       setActiveDefault: params.setActiveDefault ?? true,
       waitForHostStart: Boolean(params.waitForHostStart),
       lockedCategory: params.lockedCategory ?? null,
+      timerDurationMinutes: params.timerDurationMinutes ?? null,
+      timerMode: params.timerMode ?? 'per_player',
     }),
   });
   if (!res.ok) {
@@ -375,6 +396,8 @@ export async function createDivisionRoomsPack(params: {
   eventPrefix?: string;
   codePrefix?: string;
   waitForHostStart?: boolean;
+  timerDurationMinutes?: number | null;
+  timerMode?: MatchTimerMode;
   adminToken: string;
 }): Promise<{
   createdCodes: string[];
@@ -393,6 +416,8 @@ export async function createDivisionRoomsPack(params: {
       eventPrefix: params.eventPrefix,
       codePrefix: params.codePrefix,
       waitForHostStart: Boolean(params.waitForHostStart),
+      timerDurationMinutes: params.timerDurationMinutes ?? null,
+      timerMode: params.timerMode ?? 'per_player',
     }),
   });
   if (!res.ok) {
@@ -840,6 +865,113 @@ export async function setHostStartGate(
   );
   if (!res.ok) throw new Error('Failed to update Host Start Gate');
   return res.json();
+}
+
+export async function configureRoomMatchTimer(
+  roomCode: string,
+  params: {
+    timerDurationMinutes?: number | null;
+    timerMode?: MatchTimerMode;
+    startMatchNow?: boolean;
+    holdBeforeStart?: boolean;
+  },
+  adminToken: string
+): Promise<{
+  rooms: RoomSummaryItem[];
+  monitor: AdminMonitorSnapshot;
+  snapshot: RoomSnapshot;
+}> {
+  const knownPlayersBackup = getKnownAdminBackupsPayload(roomCode);
+  const res = await fetch(
+    `/api/admin/rooms/${encodeURIComponent(roomCode)}/timer`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ ...params, knownPlayersBackup }),
+    }
+  );
+  if (!res.ok) throw new Error('Failed to update match timer');
+  const data = (await res.json()) as {
+    rooms: RoomSummaryItem[];
+    monitor: AdminMonitorSnapshot;
+    snapshot: RoomSnapshot;
+  };
+  return {
+    ...data,
+    monitor: ingestAndStabilizeMonitor(data.monitor),
+    snapshot: ingestAndStabilizeSnapshot(data.snapshot),
+  };
+}
+
+export async function setAdminRoomTimerPaused(
+  roomCode: string,
+  paused: boolean,
+  adminToken: string
+): Promise<{
+  rooms: RoomSummaryItem[];
+  monitor: AdminMonitorSnapshot;
+  snapshot: RoomSnapshot;
+}> {
+  const knownPlayersBackup = getKnownAdminBackupsPayload(roomCode);
+  const res = await fetch(
+    `/api/admin/rooms/${encodeURIComponent(roomCode)}/timer-pause`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ paused, knownPlayersBackup }),
+    }
+  );
+  if (!res.ok) throw new Error('Failed to pause/resume match timer');
+  const data = (await res.json()) as {
+    rooms: RoomSummaryItem[];
+    monitor: AdminMonitorSnapshot;
+    snapshot: RoomSnapshot;
+  };
+  return {
+    ...data,
+    monitor: ingestAndStabilizeMonitor(data.monitor),
+    snapshot: ingestAndStabilizeSnapshot(data.snapshot),
+  };
+}
+
+export async function addAdminBonusTime(
+  roomCode: string,
+  params: { addSeconds: number; playerId?: string },
+  adminToken: string
+): Promise<{
+  rooms: RoomSummaryItem[];
+  monitor: AdminMonitorSnapshot;
+  snapshot: RoomSnapshot;
+}> {
+  const knownPlayersBackup = getKnownAdminBackupsPayload(roomCode);
+  const res = await fetch(
+    `/api/admin/rooms/${encodeURIComponent(roomCode)}/timer-bonus`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ ...params, knownPlayersBackup }),
+    }
+  );
+  if (!res.ok) throw new Error('Failed to add bonus time');
+  const data = (await res.json()) as {
+    rooms: RoomSummaryItem[];
+    monitor: AdminMonitorSnapshot;
+    snapshot: RoomSnapshot;
+  };
+  return {
+    ...data,
+    monitor: ingestAndStabilizeMonitor(data.monitor),
+    snapshot: ingestAndStabilizeSnapshot(data.snapshot),
+  };
 }
 
 export async function openRehearsalRoom(adminToken: string): Promise<{

@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getLevel } from '../src/shared/levels';
 import {
+  BUZZER_BEATER_GRACE_MS,
+  computePlayerTimerState,
+  isValidTimerMode,
+  sanitizeTimerDurationMinutes,
+} from '../src/shared/matchTimer';
+import {
   buildCompactPlayerBackup,
   mergePlayerRecordsMonotonic,
 } from '../src/shared/playerMerge';
@@ -14,6 +20,7 @@ import {
   GradeCategory,
   LivePlayerStatus,
   LiveTelemetry,
+  MatchTimerMode,
   PlayerRecord,
   PlayerStandingReport,
   RoomBackupMeta,
@@ -51,6 +58,12 @@ export interface RoomData {
   stationLockEnabled: boolean;
   heatNumber: number;
   lastResetAt?: string;
+  timerDurationMinutes: number | null;
+  timerMode: MatchTimerMode;
+  timerPaused: boolean;
+  timerPausedAt: string | null;
+  roomTimerStartedAt: string | null;
+  roomBonusSeconds: number;
   players: Record<string, PlayerRecord>;
   recentActivity: ActivityEvent[];
 }
@@ -312,6 +325,17 @@ export class RoomStore {
                 ? true
                 : Boolean(data.stationLockEnabled),
             heatNumber: Math.max(1, Number(data.heatNumber || 1)),
+            timerDurationMinutes: sanitizeTimerDurationMinutes(
+              data.timerDurationMinutes
+            ),
+            timerMode: isValidTimerMode(data.timerMode)
+              ? data.timerMode
+              : 'per_player',
+            timerPaused: Boolean(data.timerPaused),
+            timerPausedAt: data.timerPausedAt || null,
+            roomTimerStartedAt:
+              data.roomTimerStartedAt || data.competitionStartedAt || null,
+            roomBonusSeconds: Math.max(0, Number(data.roomBonusSeconds || 0)),
             players: data.players ?? {},
             recentActivity: data.recentActivity ?? [],
           });
@@ -455,6 +479,17 @@ export class RoomStore {
                 ? true
                 : Boolean(data.stationLockEnabled),
             heatNumber: Math.max(1, Number(data.heatNumber || 1)),
+            timerDurationMinutes: sanitizeTimerDurationMinutes(
+              data.timerDurationMinutes
+            ),
+            timerMode: isValidTimerMode(data.timerMode)
+              ? data.timerMode
+              : 'per_player',
+            timerPaused: Boolean(data.timerPaused),
+            timerPausedAt: data.timerPausedAt || null,
+            roomTimerStartedAt:
+              data.roomTimerStartedAt || data.competitionStartedAt || null,
+            roomBonusSeconds: Math.max(0, Number(data.roomBonusSeconds || 0)),
             players,
           });
         }
@@ -542,6 +577,8 @@ export class RoomStore {
       isRehearsal?: boolean;
       waitForHostStart?: boolean;
       lockedCategory?: GradeCategory | null;
+      timerDurationMinutes?: number | null;
+      timerMode?: MatchTimerMode;
     }
   ): RoomData {
     const roomCode = normalizeRoomCode(roomCodeInput);
@@ -560,13 +597,14 @@ export class RoomStore {
       options?.lockedCategory && isValidCategory(options.lockedCategory)
         ? options.lockedCategory
         : null;
+    const nowIso = new Date().toISOString();
 
     const room: RoomData = {
       roomCode,
       roomName: (roomNameInput?.trim() || `STEAM Arena ${roomCode}`).slice(0, 60),
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       competitionStatus: 'active',
-      competitionStartedAt: new Date().toISOString(),
+      competitionStartedAt: nowIso,
       lockedCategory,
       isActiveDefault: false,
       isRehearsal,
@@ -574,6 +612,16 @@ export class RoomStore {
       hostMatchStarted: !waitForHostStart,
       stationLockEnabled: true,
       heatNumber: 1,
+      timerDurationMinutes: sanitizeTimerDurationMinutes(
+        options?.timerDurationMinutes
+      ),
+      timerMode: isValidTimerMode(options?.timerMode)
+        ? options.timerMode
+        : 'per_player',
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: !waitForHostStart ? nowIso : null,
+      roomBonusSeconds: 0,
       players: {},
       recentActivity: [],
     };
@@ -596,6 +644,8 @@ export class RoomStore {
     eventPrefix?: string;
     codePrefix?: string;
     waitForHostStart?: boolean;
+    timerDurationMinutes?: number | null;
+    timerMode?: MatchTimerMode;
   }): RoomData[] {
     const cleanTitle =
       params?.eventPrefix?.trim().slice(0, 32) || 'STEAM Tournament';
@@ -625,6 +675,8 @@ export class RoomStore {
         setActiveDefault: false,
         waitForHostStart: Boolean(params?.waitForHostStart),
         lockedCategory: spec.cat,
+        timerDurationMinutes: params?.timerDurationMinutes,
+        timerMode: params?.timerMode,
       });
     });
   }
@@ -651,6 +703,12 @@ export class RoomStore {
         isRehearsal: r.isRehearsal,
         waitForHostStart: r.waitForHostStart,
         hostMatchStarted: r.hostMatchStarted,
+        timerDurationMinutes: r.timerDurationMinutes,
+        timerMode: r.timerMode,
+        timerPaused: r.timerPaused,
+        timerPausedAt: r.timerPausedAt,
+        roomTimerStartedAt: r.roomTimerStartedAt,
+        roomBonusSeconds: r.roomBonusSeconds,
       };
     });
   }
@@ -822,6 +880,19 @@ export class RoomStore {
       currentLevel: clampedLvl,
       joinedAt: typeof backup.joinedAt === 'string' ? backup.joinedAt : now,
       lastActiveAt: now,
+      timerStartedAt:
+        typeof backup.timerStartedAt === 'string'
+          ? backup.timerStartedAt
+          : !room.waitForHostStart || room.hostMatchStarted
+            ? typeof backup.joinedAt === 'string'
+              ? backup.joinedAt
+              : now
+            : null,
+      timerBonusSeconds: 0,
+      timerCompletedAt:
+        typeof backup.timerCompletedAt === 'string'
+          ? backup.timerCompletedAt
+          : null,
       levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(clampedLvl),
     };
@@ -868,20 +939,23 @@ export class RoomStore {
     }
   }
 
-  joinPlayer(params: {
-    roomCode: string;
-    name: string;
-    avatar: string;
-    category: GradeCategory;
-    playerId?: string;
-    isBot?: boolean;
-    allowCategorySwitch?: boolean;
-    requireExistingRoom?: boolean;
-    isSessionResume?: boolean;
-    roomName?: string;
-    lockedCategory?: GradeCategory | null;
-    waitForHostStart?: boolean;
-  }): { room: RoomData; player: PlayerRecord } {
+  joinPlayer(
+    params: {
+      roomCode: string;
+      name: string;
+      avatar: string;
+      category: GradeCategory;
+      playerId?: string;
+      isBot?: boolean;
+      allowCategorySwitch?: boolean;
+      requireExistingRoom?: boolean;
+      isSessionResume?: boolean;
+      roomName?: string;
+      lockedCategory?: GradeCategory | null;
+      waitForHostStart?: boolean;
+    },
+    nowMsOverride?: number
+  ): { room: RoomData; player: PlayerRecord } {
     const normalizedCode = normalizeRoomCode(params.roomCode);
     if (params.requireExistingRoom && !this.rooms.has(normalizedCode)) {
       throw new Error(
@@ -915,7 +989,11 @@ export class RoomStore {
       throw new Error('Player name is required');
     }
     const avatar = (params.avatar || '🤖').slice(0, 8);
-    const now = new Date().toISOString();
+    const nowMs = nowMsOverride ?? Date.now();
+    const now = new Date(nowMs).toISOString();
+    const isMatchLive = !room.waitForHostStart || room.hostMatchStarted;
+    const effectiveStartAnchor =
+      room.timerPaused && room.timerPausedAt ? room.timerPausedAt : now;
 
     if (params.playerId && room.players[params.playerId]) {
       const existing = room.players[params.playerId];
@@ -928,6 +1006,11 @@ export class RoomStore {
           : enforcedCategory;
       const categoryChanged = existing.category !== effectiveCategory;
       const nextLevel = categoryChanged ? 1 : existing.currentLevel;
+      const preservedTimerStartedAt = categoryChanged
+        ? isMatchLive
+          ? effectiveStartAnchor
+          : null
+        : existing.timerStartedAt ?? (isMatchLive ? effectiveStartAnchor : null);
       const updated: PlayerRecord = {
         ...existing,
         name: room.stationLockEnabled && !params.allowCategorySwitch ? existing.name : cleanName,
@@ -936,6 +1019,9 @@ export class RoomStore {
         releasedByTeacher: false,
         connected: true,
         lastActiveAt: now,
+        timerStartedAt: preservedTimerStartedAt,
+        timerBonusSeconds: categoryChanged ? 0 : existing.timerBonusSeconds ?? 0,
+        timerCompletedAt: categoryChanged ? null : existing.timerCompletedAt ?? null,
         levels: categoryChanged
           ? createInitialLevelsMap(effectiveCategory)
           : existing.levels,
@@ -946,6 +1032,10 @@ export class RoomStore {
       };
       const nextRoom: RoomData = {
         ...room,
+        roomTimerStartedAt:
+          isMatchLive && !room.roomTimerStartedAt
+            ? effectiveStartAnchor
+            : room.roomTimerStartedAt,
         players: { ...room.players, [updated.id]: updated },
       };
       this.rooms.set(room.roomCode, nextRoom);
@@ -966,6 +1056,9 @@ export class RoomStore {
       currentLevel: 1,
       joinedAt: now,
       lastActiveAt: now,
+      timerStartedAt: isMatchLive ? effectiveStartAnchor : null,
+      timerBonusSeconds: 0,
+      timerCompletedAt: null,
       levels: createInitialLevelsMap(enforcedCategory),
       telemetry: createInitialTelemetry(1),
     };
@@ -983,6 +1076,10 @@ export class RoomStore {
 
     const nextRoom: RoomData = {
       ...room,
+      roomTimerStartedAt:
+        isMatchLive && !room.roomTimerStartedAt
+          ? effectiveStartAnchor
+          : room.roomTimerStartedAt,
       players: { ...room.players, [player.id]: player },
       recentActivity: [event, ...room.recentActivity].slice(
         0,
@@ -1132,19 +1229,22 @@ export class RoomStore {
     });
   }
 
-  recordLevelAttempt(params: {
-    roomCode: string;
-    playerId: string;
-    levelNumber: number;
-    passed: boolean;
-    optimal: boolean;
-    blocksUsed: number;
-    durationMs: number;
-    hintsUsed: number;
-    code: string;
-    failureStatus?: LivePlayerStatus;
-    errorMessage?: string | null;
-  }): {
+  recordLevelAttempt(
+    params: {
+      roomCode: string;
+      playerId: string;
+      levelNumber: number;
+      passed: boolean;
+      optimal: boolean;
+      blocksUsed: number;
+      durationMs: number;
+      hintsUsed: number;
+      code: string;
+      failureStatus?: LivePlayerStatus;
+      errorMessage?: string | null;
+    },
+    nowMsOverride?: number
+  ): {
     player: PlayerRecord;
     pointsDelta: number;
     levelPoints: number;
@@ -1153,6 +1253,18 @@ export class RoomStore {
     if (!room) throw new Error('Room not found');
     const player = room.players[params.playerId];
     if (!player) throw new Error('Player not found in room');
+
+    const nowMs = nowMsOverride ?? Date.now();
+    if (!player.isBot) {
+      const timerState = computePlayerTimerState(room, player, nowMs);
+      if (
+        timerState.enabled &&
+        timerState.isExpired &&
+        timerState.overtimeMs > BUZZER_BEATER_GRACE_MS
+      ) {
+        throw new Error('Your match time is finished!');
+      }
+    }
 
     const levelNum = Math.max(1, Math.min(20, Math.floor(params.levelNumber)));
     const levelDef = getLevel(player.category, levelNum);
@@ -1170,7 +1282,7 @@ export class RoomStore {
       concept: levelDef.concept,
     };
 
-    const now = new Date().toISOString();
+    const now = new Date(nowMs).toISOString();
     const nextAttempts = prev.attempts + 1;
     const totalHints = Math.max(prev.hintsUsed, Math.max(0, params.hintsUsed));
     const safeDuration = Math.max(500, Math.min(3600_000, params.durationMs));
@@ -1240,6 +1352,10 @@ export class RoomStore {
           ? Math.max(player.currentLevel, levelNum + 1)
           : player.currentLevel,
       lastActiveAt: now,
+      timerCompletedAt:
+        completedTotal === 20
+          ? player.timerCompletedAt ?? now
+          : player.timerCompletedAt ?? null,
       levels: nextLevels,
       telemetry: {
         ...player.telemetry,
@@ -1353,6 +1469,13 @@ export class RoomStore {
       hostMatchStarted: true,
       stationLockEnabled: true,
       heatNumber: 1,
+      timerDurationMinutes: null,
+      timerMode: 'per_player',
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: null,
+      roomBonusSeconds: 0,
+      serverNowMs: Date.now(),
       leaderboard,
       categoryStandings: {
         grade12: leaderboard.filter((e) => e.category === 'grade12'),
@@ -1390,6 +1513,13 @@ export class RoomStore {
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
       lastResetAt: room.lastResetAt ?? null,
+      timerDurationMinutes: room.timerDurationMinutes,
+      timerMode: room.timerMode,
+      timerPaused: room.timerPaused,
+      timerPausedAt: room.timerPausedAt,
+      roomTimerStartedAt: room.roomTimerStartedAt,
+      roomBonusSeconds: room.roomBonusSeconds,
+      serverNowMs: Date.now(),
       leaderboard,
       categoryStandings: {
         grade12: leaderboard.filter((e) => e.category === 'grade12'),
@@ -1418,6 +1548,12 @@ export class RoomStore {
     stationLockEnabled: boolean;
     heatNumber: number;
     lastResetAt?: string | null;
+    timerDurationMinutes?: number | null;
+    timerMode?: MatchTimerMode;
+    timerPaused?: boolean;
+    timerPausedAt?: string | null;
+    roomTimerStartedAt?: string | null;
+    roomBonusSeconds?: number;
     playerList: PlayerRecord[];
     liveEvents: ActivityEvent[];
     lanUrls: string[];
@@ -1529,6 +1665,13 @@ export class RoomStore {
       stationLockEnabled: params.stationLockEnabled,
       heatNumber: params.heatNumber,
       lastResetAt: params.lastResetAt ?? null,
+      timerDurationMinutes: params.timerDurationMinutes ?? null,
+      timerMode: params.timerMode ?? 'per_player',
+      timerPaused: Boolean(params.timerPaused),
+      timerPausedAt: params.timerPausedAt ?? null,
+      roomTimerStartedAt: params.roomTimerStartedAt ?? null,
+      roomBonusSeconds: params.roomBonusSeconds ?? 0,
+      serverNowMs: Date.now(),
       lanUrls: params.lanUrls,
       summary: {
         totalPlayers,
@@ -1601,6 +1744,12 @@ export class RoomStore {
       stationLockEnabled: room.stationLockEnabled,
       heatNumber: room.heatNumber,
       lastResetAt: room.lastResetAt ?? null,
+      timerDurationMinutes: room.timerDurationMinutes,
+      timerMode: room.timerMode,
+      timerPaused: room.timerPaused,
+      timerPausedAt: room.timerPausedAt,
+      roomTimerStartedAt: room.roomTimerStartedAt,
+      roomBonusSeconds: room.roomBonusSeconds,
       playerList: Object.values(room.players),
       liveEvents: room.recentActivity.map((ev) => ({
         ...ev,
@@ -1658,7 +1807,8 @@ export class RoomStore {
 
   setWaitHostStartConfig(
     roomCodeInput: string,
-    params: { waitForHostStart?: boolean; hostMatchStarted?: boolean }
+    params: { waitForHostStart?: boolean; hostMatchStarted?: boolean },
+    nowMsOverride?: number
   ): RoomData {
     const room = this.getOrCreateRoom(roomCodeInput);
     const nextWait =
@@ -1676,9 +1826,21 @@ export class RoomStore {
       nextStarted = false;
     }
 
-    const now = new Date().toISOString();
+    const nowMs = nowMsOverride ?? Date.now();
+    const now = new Date(nowMs).toISOString();
     const events = [...room.recentActivity];
+    const nextPlayers: Record<string, PlayerRecord> = { ...room.players };
+
     if (!room.hostMatchStarted && nextStarted) {
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        if (!p.releasedByTeacher && !p.timerStartedAt) {
+          nextPlayers[pid] = {
+            ...p,
+            timerStartedAt: now,
+            timerBonusSeconds: p.timerBonusSeconds ?? 0,
+          };
+        }
+      }
       events.unshift({
         id: `ev_${crypto.randomBytes(5).toString('hex')}`,
         timestamp: now,
@@ -1687,8 +1849,19 @@ export class RoomStore {
         avatar: '🚦',
         category: 'grade34',
         type: 'joined',
-        message: 'Host started the match — All stations GO!',
+        message: room.timerDurationMinutes
+          ? `Host started the match (${room.timerDurationMinutes}m timer live) — All stations GO!`
+          : 'Host started the match — All stations GO!',
       });
+    } else if (room.hostMatchStarted && !nextStarted) {
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        const solvedAny = Object.values(p.levels).some(
+          (l) => l.status === 'passed' || l.status === 'optimal'
+        );
+        if (!p.releasedByTeacher && !solvedAny) {
+          nextPlayers[pid] = { ...p, timerStartedAt: null };
+        }
+      }
     }
 
     const nextRoom: RoomData = {
@@ -1697,7 +1870,284 @@ export class RoomStore {
       hostMatchStarted: nextStarted,
       competitionStartedAt:
         !room.hostMatchStarted && nextStarted ? now : room.competitionStartedAt,
+      roomTimerStartedAt:
+        !room.hostMatchStarted && nextStarted
+          ? now
+          : !nextStarted
+            ? null
+            : room.roomTimerStartedAt || now,
+      timerPaused: !nextStarted ? false : room.timerPaused,
+      timerPausedAt: !nextStarted ? null : room.timerPausedAt,
+      players: nextPlayers,
       recentActivity: events.slice(0, MAX_ACTIVITY_ITEMS),
+    };
+    this.rooms.set(room.roomCode, nextRoom);
+    this.saveToDisk(room.roomCode);
+    return nextRoom;
+  }
+
+  configureRoomTimer(
+    roomCodeInput: string,
+    params: {
+      timerDurationMinutes?: number | null;
+      timerMode?: MatchTimerMode;
+      startMatchNow?: boolean;
+      holdBeforeStart?: boolean;
+    },
+    nowMsOverride?: number
+  ): RoomData {
+    const room = this.getOrCreateRoom(roomCodeInput);
+    const nowMs = nowMsOverride ?? Date.now();
+    const now = new Date(nowMs).toISOString();
+
+    const nextDuration =
+      params.timerDurationMinutes !== undefined
+        ? sanitizeTimerDurationMinutes(params.timerDurationMinutes)
+        : room.timerDurationMinutes;
+    const nextMode: MatchTimerMode = isValidTimerMode(params.timerMode)
+      ? params.timerMode
+      : room.timerMode || 'per_player';
+
+    let nextWait = room.waitForHostStart;
+    let nextStarted = room.hostMatchStarted;
+    let nextRoomTimerStartedAt = room.roomTimerStartedAt;
+    let nextPaused = room.timerPaused;
+    let nextPausedAt = room.timerPausedAt;
+    let nextRoomBonus = room.roomBonusSeconds;
+
+    if (params.holdBeforeStart) {
+      nextWait = true;
+      nextStarted = false;
+      nextRoomTimerStartedAt = null;
+      nextPaused = false;
+      nextPausedAt = null;
+      nextRoomBonus = 0;
+    } else if (params.startMatchNow) {
+      nextStarted = true;
+      nextPaused = false;
+      nextPausedAt = null;
+      nextRoomBonus = 0;
+      nextRoomTimerStartedAt = now;
+    } else if (nextStarted && nextDuration && !nextRoomTimerStartedAt) {
+      nextRoomTimerStartedAt = now;
+    }
+
+    if (!nextDuration) {
+      nextPaused = false;
+      nextPausedAt = null;
+      nextRoomBonus = 0;
+    }
+
+    const nextPlayers: Record<string, PlayerRecord> = { ...room.players };
+    if (nextDuration && nextStarted) {
+      const anchor = nextPaused && nextPausedAt ? nextPausedAt : now;
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        if (!p.releasedByTeacher && !p.timerStartedAt) {
+          nextPlayers[pid] = {
+            ...p,
+            timerStartedAt: anchor,
+            timerBonusSeconds: p.timerBonusSeconds ?? 0,
+          };
+        }
+      }
+    } else if (params.holdBeforeStart) {
+      for (const [pid, p] of Object.entries(nextPlayers)) {
+        const solvedAny = Object.values(p.levels).some(
+          (l) => l.status === 'passed' || l.status === 'optimal'
+        );
+        if (!p.releasedByTeacher && !solvedAny) {
+          nextPlayers[pid] = { ...p, timerStartedAt: null };
+        }
+      }
+    }
+
+    const events = [...room.recentActivity];
+    if (params.startMatchNow && !room.hostMatchStarted) {
+      events.unshift({
+        id: `ev_${crypto.randomBytes(5).toString('hex')}`,
+        timestamp: now,
+        playerId: 'admin',
+        playerName: 'Tournament Host',
+        avatar: '⏱️',
+        category: 'grade34',
+        type: 'joined',
+        message: nextDuration
+          ? `Host started ${nextDuration}-min timed match (${nextMode === 'per_player' ? 'Per-Player Start' : 'Shared Cutoff'})!`
+          : 'Host started the match — Open for joining!',
+      });
+    } else if (nextDuration !== room.timerDurationMinutes) {
+      events.unshift({
+        id: `ev_${crypto.randomBytes(5).toString('hex')}`,
+        timestamp: now,
+        playerId: 'admin',
+        playerName: 'Tournament Host',
+        avatar: '⏱️',
+        category: 'grade34',
+        type: 'joined',
+        message: nextDuration
+          ? `Host set match timer to ${nextDuration} min (${nextMode === 'per_player' ? 'Per-Player Start' : 'Shared Cutoff'})`
+          : 'Host switched match timer to Unlimited (No Timer)',
+        adminOnly: true,
+      });
+    }
+
+    const nextRoom: RoomData = {
+      ...room,
+      waitForHostStart: nextWait,
+      hostMatchStarted: nextStarted,
+      competitionStartedAt:
+        params.startMatchNow && !room.hostMatchStarted
+          ? now
+          : room.competitionStartedAt,
+      timerDurationMinutes: nextDuration,
+      timerMode: nextMode,
+      timerPaused: nextPaused,
+      timerPausedAt: nextPausedAt,
+      roomTimerStartedAt: nextRoomTimerStartedAt,
+      roomBonusSeconds: nextRoomBonus,
+      players: nextPlayers,
+      recentActivity: events.slice(0, MAX_ACTIVITY_ITEMS),
+    };
+    this.rooms.set(room.roomCode, nextRoom);
+    this.saveToDisk(room.roomCode);
+    return nextRoom;
+  }
+
+  setRoomTimerPaused(
+    roomCodeInput: string,
+    paused: boolean,
+    nowMsOverride?: number
+  ): RoomData {
+    const room = this.getOrCreateRoom(roomCodeInput);
+    if (!room.timerDurationMinutes) return room;
+
+    const nowMs = nowMsOverride ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (paused && !room.timerPaused) {
+      const nextRoom: RoomData = {
+        ...room,
+        timerPaused: true,
+        timerPausedAt: nowIso,
+      };
+      this.rooms.set(room.roomCode, nextRoom);
+      this.saveToDisk(room.roomCode);
+      return nextRoom;
+    }
+
+    if (!paused && room.timerPaused) {
+      const pausedAtMs = room.timerPausedAt
+        ? Date.parse(room.timerPausedAt)
+        : nowMs;
+      const deltaMs = Math.max(
+        0,
+        nowMs - (Number.isFinite(pausedAtMs) ? pausedAtMs : nowMs)
+      );
+
+      const shiftIso = (iso: string | null | undefined): string | null => {
+        if (!iso) return null;
+        const parsed = Date.parse(iso);
+        if (!Number.isFinite(parsed)) return iso;
+        return new Date(parsed + deltaMs).toISOString();
+      };
+
+      const nextPlayers: Record<string, PlayerRecord> = {};
+      for (const [pid, p] of Object.entries(room.players)) {
+        if (p.releasedByTeacher || p.timerCompletedAt || !p.timerStartedAt) {
+          nextPlayers[pid] = p;
+        } else {
+          nextPlayers[pid] = {
+            ...p,
+            timerStartedAt: shiftIso(p.timerStartedAt),
+          };
+        }
+      }
+
+      const nextRoom: RoomData = {
+        ...room,
+        timerPaused: false,
+        timerPausedAt: null,
+        roomTimerStartedAt: shiftIso(room.roomTimerStartedAt),
+        players: nextPlayers,
+      };
+      this.rooms.set(room.roomCode, nextRoom);
+      this.saveToDisk(room.roomCode);
+      return nextRoom;
+    }
+
+    return room;
+  }
+
+  addBonusTime(
+    roomCodeInput: string,
+    params: { addSeconds: number; playerId?: string },
+    nowMsOverride?: number
+  ): RoomData {
+    const room = this.getOrCreateRoom(roomCodeInput);
+    if (!room.timerDurationMinutes) return room;
+
+    const addSec = Math.max(-3600, Math.min(7200, Math.round(params.addSeconds)));
+    if (addSec === 0) return room;
+    const nowMs = nowMsOverride ?? Date.now();
+
+    if (params.playerId) {
+      const target = room.players[params.playerId];
+      if (!target) return room;
+      const st = computePlayerTimerState(room, target, nowMs);
+      let nextPlayerBonus = target.timerBonusSeconds ?? 0;
+
+      if (addSec > 0 && st.enabled && st.isExpired) {
+        const neededMs = st.overtimeMs + addSec * 1_000;
+        nextPlayerBonus += Math.ceil(neededMs / 1_000);
+      } else {
+        nextPlayerBonus = Math.max(0, nextPlayerBonus + addSec);
+      }
+
+      const nextRoom: RoomData = {
+        ...room,
+        players: {
+          ...room.players,
+          [target.id]: {
+            ...target,
+            timerBonusSeconds: nextPlayerBonus,
+          },
+        },
+      };
+      this.rooms.set(room.roomCode, nextRoom);
+      this.saveToDisk(room.roomCode);
+      return nextRoom;
+    }
+
+    const nextRoomBonus = Math.max(0, (room.roomBonusSeconds || 0) + addSec);
+    const tempRoom: RoomData = { ...room, roomBonusSeconds: nextRoomBonus };
+    const nextPlayers: Record<string, PlayerRecord> = {};
+
+    for (const [pid, p] of Object.entries(room.players)) {
+      if (p.releasedByTeacher || p.isBot || addSec <= 0) {
+        nextPlayers[pid] = p;
+        continue;
+      }
+      const stAfterRoomBonus = computePlayerTimerState(tempRoom, p, nowMs);
+      if (
+        stAfterRoomBonus.enabled &&
+        (stAfterRoomBonus.remainingMs ?? 0) < addSec * 1_000 &&
+        computePlayerTimerState(room, p, nowMs).isExpired
+      ) {
+        const deficitMs =
+          addSec * 1_000 - (stAfterRoomBonus.remainingMs ?? 0) + stAfterRoomBonus.overtimeMs;
+        nextPlayers[pid] = {
+          ...p,
+          timerBonusSeconds:
+            (p.timerBonusSeconds ?? 0) + Math.ceil(deficitMs / 1_000),
+        };
+      } else {
+        nextPlayers[pid] = p;
+      }
+    }
+
+    const nextRoom: RoomData = {
+      ...tempRoom,
+      players: nextPlayers,
     };
     this.rooms.set(room.roomCode, nextRoom);
     this.saveToDisk(room.roomCode);
@@ -1738,6 +2188,10 @@ export class RoomStore {
       stationLockEnabled: true,
       // If Wait-for-Host-Start is ON, re-arm the waiting lounge for the next heat!
       hostMatchStarted: !room.waitForHostStart,
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: !room.waitForHostStart ? now : null,
+      roomBonusSeconds: 0,
       players: updatedPlayers,
       recentActivity: [event, ...room.recentActivity].slice(
         0,
@@ -1942,6 +2396,19 @@ export class RoomStore {
           ? true
           : Boolean(restoredRoom.stationLockEnabled),
       heatNumber: Math.max(1, Number(restoredRoom.heatNumber || 1)),
+      timerDurationMinutes: sanitizeTimerDurationMinutes(
+        restoredRoom.timerDurationMinutes
+      ),
+      timerMode: isValidTimerMode(restoredRoom.timerMode)
+        ? restoredRoom.timerMode
+        : 'per_player',
+      timerPaused: Boolean(restoredRoom.timerPaused),
+      timerPausedAt: restoredRoom.timerPausedAt || null,
+      roomTimerStartedAt:
+        restoredRoom.roomTimerStartedAt ||
+        restoredRoom.competitionStartedAt ||
+        null,
+      roomBonusSeconds: Math.max(0, Number(restoredRoom.roomBonusSeconds || 0)),
       players: sanitizedPlayers,
     };
 
@@ -2025,6 +2492,12 @@ export class RoomStore {
       stationLockEnabled: true,
       heatNumber: 1,
       lastResetAt: now,
+      timerDurationMinutes: existing?.timerDurationMinutes ?? null,
+      timerMode: existing?.timerMode ?? 'per_player',
+      timerPaused: false,
+      timerPausedAt: null,
+      roomTimerStartedAt: !waitForHostStart ? now : null,
+      roomBonusSeconds: 0,
       players: {},
       recentActivity: [],
     };

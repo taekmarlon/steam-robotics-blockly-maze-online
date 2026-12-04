@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import express from 'express';
 import os from 'node:os';
 import {
+  isValidTimerMode,
+  sanitizeTimerDurationMinutes,
+} from '../src/shared/matchTimer';
+import {
   isVercelProtectedPreviewHost,
   stripVercelProtectedSuffix,
 } from '../src/shared/publicUrl';
@@ -387,6 +391,8 @@ export function createArenaApp(options?: {
       setActiveDefault,
       waitForHostStart,
       lockedCategory,
+      timerDurationMinutes,
+      timerMode,
     } = req.body ?? {};
     const generatedCode =
       typeof roomCode === 'string' && roomCode.trim()
@@ -401,6 +407,8 @@ export function createArenaApp(options?: {
         setActiveDefault === undefined ? true : Boolean(setActiveDefault),
       waitForHostStart: Boolean(waitForHostStart),
       lockedCategory: validLock,
+      timerDurationMinutes: sanitizeTimerDurationMinutes(timerDurationMinutes),
+      timerMode: isValidTimerMode(timerMode) ? timerMode : 'per_player',
     });
     hooks.onBroadcastRoomSummaries?.();
     res.status(201).json({
@@ -414,11 +422,19 @@ export function createArenaApp(options?: {
 
   app.post('/api/admin/rooms-pack', requireAdmin, (req, res) => {
     const urls = resolveShareUrls(req, port);
-    const { eventPrefix, codePrefix, waitForHostStart } = req.body ?? {};
+    const {
+      eventPrefix,
+      codePrefix,
+      waitForHostStart,
+      timerDurationMinutes,
+      timerMode,
+    } = req.body ?? {};
     const created = store.createDivisionRoomsPack({
       eventPrefix: typeof eventPrefix === 'string' ? eventPrefix : undefined,
       codePrefix: typeof codePrefix === 'string' ? codePrefix : undefined,
       waitForHostStart: Boolean(waitForHostStart),
+      timerDurationMinutes: sanitizeTimerDurationMinutes(timerDurationMinutes),
+      timerMode: isValidTimerMode(timerMode) ? timerMode : 'per_player',
     });
     hooks.onBroadcastRoomSummaries?.();
     const firstCode = created[0].roomCode;
@@ -584,9 +600,9 @@ export function createArenaApp(options?: {
         snapshot: store.getRoomSnapshot(normalized, urls),
       });
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Attempt failed',
-      });
+      const msg = err instanceof Error ? err.message : 'Attempt failed';
+      const status = /time is finished/i.test(msg) ? 403 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -805,6 +821,77 @@ export function createArenaApp(options?: {
       });
     }
   );
+
+  app.post('/api/admin/rooms/:code/timer', requireAdmin, (req, res) => {
+    const urls = resolveShareUrls(req, port);
+    const code = normalizeRoomCode(String(req.params.code));
+    const {
+      timerDurationMinutes,
+      timerMode,
+      startMatchNow,
+      holdBeforeStart,
+      knownPlayersBackup,
+    } = req.body ?? {};
+    if (Array.isArray(knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(knownPlayersBackup, code);
+    }
+    store.configureRoomTimer(code, {
+      timerDurationMinutes:
+        timerDurationMinutes === undefined
+          ? undefined
+          : sanitizeTimerDurationMinutes(timerDurationMinutes),
+      timerMode: isValidTimerMode(timerMode) ? timerMode : undefined,
+      startMatchNow:
+        startMatchNow === undefined ? undefined : Boolean(startMatchNow),
+      holdBeforeStart:
+        holdBeforeStart === undefined ? undefined : Boolean(holdBeforeStart),
+    });
+    hooks.onBroadcastRoom?.(code);
+    res.json({
+      ok: true,
+      rooms: store.listRooms(),
+      monitor: store.getAdminMonitorSnapshot(code, urls),
+      snapshot: store.getRoomSnapshot(code, urls),
+    });
+  });
+
+  app.post('/api/admin/rooms/:code/timer-pause', requireAdmin, (req, res) => {
+    const urls = resolveShareUrls(req, port);
+    const code = normalizeRoomCode(String(req.params.code));
+    if (Array.isArray(req.body?.knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+    }
+    const paused = Boolean(req.body?.paused);
+    store.setRoomTimerPaused(code, paused);
+    hooks.onBroadcastRoom?.(code);
+    res.json({
+      ok: true,
+      rooms: store.listRooms(),
+      monitor: store.getAdminMonitorSnapshot(code, urls),
+      snapshot: store.getRoomSnapshot(code, urls),
+    });
+  });
+
+  app.post('/api/admin/rooms/:code/timer-bonus', requireAdmin, (req, res) => {
+    const urls = resolveShareUrls(req, port);
+    const code = normalizeRoomCode(String(req.params.code));
+    if (Array.isArray(req.body?.knownPlayersBackup)) {
+      store.mergeAdminKnownPlayers(req.body.knownPlayersBackup, code);
+    }
+    const addSeconds = Number(req.body?.addSeconds || 0);
+    const playerId =
+      typeof req.body?.playerId === 'string' && req.body.playerId.trim()
+        ? req.body.playerId.trim()
+        : undefined;
+    store.addBonusTime(code, { addSeconds, playerId });
+    hooks.onBroadcastRoom?.(code);
+    res.json({
+      ok: true,
+      rooms: store.listRooms(),
+      monitor: store.getAdminMonitorSnapshot(code, urls),
+      snapshot: store.getRoomSnapshot(code, urls),
+    });
+  });
 
   app.post('/api/admin/rehearsal-room', requireAdmin, (req, res) => {
     const urls = resolveShareUrls(req, port);

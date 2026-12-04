@@ -276,9 +276,33 @@ export function mergePlayerRecordsMonotonic(
     telemetryChanged = true;
   }
 
+  const nextTimerStartedAt = preferIncomingCurrentLevel
+    ? incoming.timerStartedAt !== undefined
+      ? incoming.timerStartedAt
+      : base.timerStartedAt
+    : base.timerStartedAt;
+  const nextTimerBonusSeconds = preferIncomingCurrentLevel
+    ? incoming.timerBonusSeconds !== undefined
+      ? incoming.timerBonusSeconds
+      : base.timerBonusSeconds
+    : base.timerBonusSeconds;
+  const nextTimerCompletedAt = preferIncomingCurrentLevel
+    ? incoming.timerCompletedAt !== undefined
+      ? incoming.timerCompletedAt
+      : base.timerCompletedAt
+    : isLvl20Solved && highestSolved >= 20
+      ? base.timerCompletedAt ?? incoming.timerCompletedAt ?? null
+      : base.timerCompletedAt;
+
+  const timerFieldsChanged =
+    nextTimerStartedAt !== base.timerStartedAt ||
+    nextTimerBonusSeconds !== base.timerBonusSeconds ||
+    nextTimerCompletedAt !== base.timerCompletedAt;
+
   if (
     !levelsChanged &&
     !telemetryChanged &&
+    !timerFieldsChanged &&
     nextCurrentLevel === base.currentLevel
   ) {
     return { player: base, levelsChanged: false };
@@ -289,6 +313,9 @@ export function mergePlayerRecordsMonotonic(
     player: {
       ...base,
       currentLevel: nextCurrentLevel,
+      timerStartedAt: nextTimerStartedAt,
+      timerBonusSeconds: nextTimerBonusSeconds,
+      timerCompletedAt: nextTimerCompletedAt,
       levels: nextLevels,
       telemetry: nextTelemetry,
     },
@@ -317,6 +344,8 @@ export function buildCompactPlayerBackup(
     releasedByTeacher: Boolean(player.releasedByTeacher),
     currentLevel: player.currentLevel,
     joinedAt: player.joinedAt,
+    timerStartedAt: player.timerStartedAt ?? null,
+    timerCompletedAt: player.timerCompletedAt ?? null,
     levels: activeLevels,
     telemetry: player.telemetry,
   };
